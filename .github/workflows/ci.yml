@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Frontend Typecheck & Vite Build
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: Windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: Windows/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  backend-checks:
+    name: Backend Syntax, Taxonomy & Geocoder Checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile all Python modules
+        run: |
+          python -m py_compile Windows/backend/server.py Windows/backend/cli.py `
+            Windows/backend/core/database.py Windows/backend/core/geocoder.py `
+            Windows/backend/core/library_scanner.py Windows/backend/core/media_parser.py `
+            Windows/backend/core/network_nodes.py Windows/backend/core/photo_pairing.py `
+            Windows/backend/core/sample_library.py Windows/backend/core/storage.py `
+            Windows/backend/core/transcoder.py Windows/backend/core/visual_dedup.py `
+            Windows/backend/models/bioclip2_onnx.py Scripts/download_model.py
+      - name: Verify 325-species taxonomy & offline reverse geocoder
+        run: |
+          python -c "
+          import json, sys
+          sys.path.insert(0, 'Windows/backend')
+          with open('Windows/backend/models/east_asia_325_taxonomy.json', encoding='utf-8') as f:
+              data = json.load(f)
+          species = data['species']
+          assert len(species) == 325, f'Expected 325 species, got {len(species)}'
+          cn1 = [s for s in species if s.get('protectionLevel') == 'CN-I']
+          cn2 = [s for s in species if s.get('protectionLevel') == 'CN-II']
+          assert len(cn1) >= 8 and len(cn2) >= 50
+          from core.geocoder import reverse_geocode
+          assert reverse_geocode(31.2304, 121.4737)['cityZH'] == '上海'
+          assert reverse_geocode(31.5167, 121.9500)['isWetland'] is True
+          assert reverse_geocode(35.6762, 139.6503)['cityZH'] == '东京'
+          print(f'OK: {len(species)} species ({len(cn1)} CN-I, {len(cn2)} CN-II) & geocoder verified.')
+          "

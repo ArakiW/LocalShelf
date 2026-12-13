@@ -1,0 +1,40 @@
+# Dependencies & Frontend/Electron Build Artifacts
+Windows/node_modules/
+Windows/dist/
+Windows/build/
+Dist/
+dist/
+build/
+node_modules/
+
+# Python Bytecode & Virtual Environments
+**/__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Large AI Model Weights (hosted in GitHub Releases v1.4.0, download via Scripts/download_model.py)
+Windows/backend/models/bioclip2_vit_l14.onnx
+Windows/backend/models/bird_detector.onnx
+*.onnx
+*.onnx.data
+
+# Local Catalog Databases, Caches, Backups & Logs
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+
+# Local IDE / Editor / OS Files
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+.env
+.env.*
