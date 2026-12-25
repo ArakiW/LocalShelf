@@ -12,19 +12,21 @@ Implements:
 """
 
 import io
+import logging
 import os
 import re
-import uuid
 from typing import List, Dict, Optional, Tuple
 from datetime import datetime
 from PIL import Image
-from PIL.ExifTags import TAGS, GPSTAGS
+from PIL.ExifTags import TAGS
+
+logger = logging.getLogger(__name__)
 
 try:
     import pillow_heif
     pillow_heif.register_heif_opener()
-except Exception:
-    pass
+except Exception as exc:
+    logger.debug("pillow_heif unavailable: %s", exc)
 
 RAW_EXTENSIONS = {".arw", ".dng", ".cr3", ".nef", ".raw", ".orf", ".rw2", ".raf", ".pef"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".tif", ".tiff"}
@@ -82,9 +84,7 @@ class PhotoPairingEngine:
             if live_video:
                 meta["livePhotoVideoPath"] = live_video
 
-            asset_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"localshelf_photo_{stem}_{os.path.basename(primary_path)}"))
             assets.append({
-                "assetId": asset_id,
                 "displayTitle": os.path.basename(primary_path),
                 "primaryPath": primary_path,
                 "rawPath": raw_path,
@@ -154,8 +154,8 @@ class PhotoPairingEngine:
                 gps_ifd = exif_obj.get_ifd(0x8825)
                 if isinstance(gps_ifd, dict) and gps_ifd:
                     items[0x8825] = gps_ifd
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed reading EXIF IFD: %s", exc)
 
         for tag_id, value in items.items():
             tag = TAGS.get(tag_id, tag_id)
@@ -210,8 +210,8 @@ class PhotoPairingEngine:
                     cls._apply_exif_dict(meta, ex)
                 if meta.get("cameraModel") and meta.get("iso"):
                     return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("TIFF RAW EXIF header read failed for %s: %s", raw_path, exc)
 
         # 2. Fallback: scan first 512 KB for embedded JPEG EXIF header (covers CR3 / RAF / proprietary RAWs)
         try:
@@ -225,8 +225,8 @@ class PhotoPairingEngine:
                     ex = jimg.getexif()
                     if ex:
                         cls._apply_exif_dict(meta, ex)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Embedded JPEG EXIF fallback failed for %s: %s", raw_path, exc)
 
     def extract_exif(self, image_path: str) -> Dict:
         try:
@@ -263,8 +263,8 @@ class PhotoPairingEngine:
                     legacy = img._getexif()
                     if legacy:
                         self._apply_exif_dict(meta, legacy)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("EXIF extraction failed for %s: %s", image_path, exc)
         return meta
 
     def detect_rapid_bursts(self, sorted_assets: List[Dict], max_interval_seconds: float = 2.5):

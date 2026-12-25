@@ -37,7 +37,9 @@ class HardwareTranscoder:
         self._jobs: Dict[str, Dict] = {}
         self._active_proc: Optional[subprocess.Popen] = None
         self._active_job_id: Optional[str] = None
+        self._active_tmp_out: Optional[str] = None
         self._cancel_ids: set = set()
+        self._shutdown_event = threading.Event()
         self._queue: queue.Queue = queue.Queue()
 
         # Load persisted history (mark any stale 'transcoding'/'queued' from previous crash as cancelled)
@@ -176,17 +178,30 @@ class HardwareTranscoder:
             },
         ]
 
-    def _validate_output_dir(self, out_dir: Optional[str]) -> str:
-        target = os.path.abspath(out_dir) if out_dir else self.default_export_dir
-        target_norm = os.path.normcase(target).rstrip("\\/") + os.sep
+    def _validate_output_dir(self, out_dir: Optional[str], source_path: Optional[str] = None) -> str:
+        raw_target = os.path.abspath(out_dir) if out_dir else self.default_export_dir
+        target_real = os.path.realpath(raw_target)
+        target_norm = os.path.normcase(target_real).rstrip("\\/")
+        target_prefix = target_norm + os.sep
+        exports_real = os.path.normcase(os.path.realpath(self.default_export_dir)).rstrip("\\/")
+
         for r in self.db.list_roots():
-            root_norm = os.path.normcase(os.path.abspath(r["path"])).rstrip("\\/") + os.sep
-            if target_norm.startswith(root_norm):
+            root_norm = os.path.normcase(os.path.realpath(r["path"])).rstrip("\\/")
+            if target_norm == root_norm or target_prefix.startswith(root_norm + os.sep):
                 raise ValueError(
                     f"ADR-001 Read-Only Protection: cannot write transcoded exports inside source library folder ({r['path']})."
                 )
-        os.makedirs(target, exist_ok=True)
-        return target
+
+        if source_path:
+            src_dir_norm = os.path.normcase(os.path.realpath(os.path.dirname(source_path))).rstrip("\\/")
+            in_exports = target_norm == exports_real or target_prefix.startswith(exports_real + os.sep)
+            if not in_exports and (target_norm == src_dir_norm or target_prefix.startswith(src_dir_norm + os.sep)):
+                raise ValueError(
+                    "ADR-001 Read-Only Protection: cannot write transcoded exports into the source media directory."
+                )
+
+        os.makedirs(target_real, exist_ok=True)
+        return target_real
 
     def enqueue_job(
         self,
@@ -208,39 +223,41 @@ class HardwareTranscoder:
         if not preset:
             raise ValueError(f"Unknown preset: {preset_id}")
 
-        safe_dir = self._validate_output_dir(output_dir)
+        safe_dir = self._validate_output_dir(output_dir, source_path=source_path)
         base_stem = os.path.splitext(os.path.basename(source_path))[0]
         clean_stem = re.sub(r'[<>:"/\\|?*]+', "_", base_stem)[:80]
         suffix_tag = preset_id.replace("p_", "")
         ext = preset["container"]
-        out_path = os.path.join(safe_dir, f"{clean_stem}_{suffix_tag}.{ext}")
-        counter = 1
-        while os.path.exists(out_path):
-            out_path = os.path.join(safe_dir, f"{clean_stem}_{suffix_tag}_{counter}.{ext}")
-            counter += 1
 
         job_id = f"job_{uuid.uuid4().hex[:12]}"
-        job = {
-            "id": job_id,
-            "assetId": asset_id,
-            "resourceId": resource_id,
-            "title": title or os.path.basename(source_path),
-            "sourcePath": source_path,
-            "outputPath": out_path,
-            "presetId": preset_id,
-            "presetName": preset["name"],
-            "status": "queued",
-            "progress": 0.0,
-            "fps": 0.0,
-            "speed": "",
-            "eta": "Queued",
-            "sourceBytes": os.path.getsize(source_path),
-            "outputBytes": 0,
-            "error": None,
-            "createdDate": time.time(),
-            "finishedDate": None,
-        }
         with self.lock:
+            reserved = {os.path.normcase(j.get("outputPath") or "") for j in self._jobs.values()}
+            out_path = os.path.join(safe_dir, f"{clean_stem}_{suffix_tag}.{ext}")
+            counter = 1
+            while os.path.exists(out_path) or os.path.normcase(out_path) in reserved:
+                out_path = os.path.join(safe_dir, f"{clean_stem}_{suffix_tag}_{counter}.{ext}")
+                counter += 1
+
+            job = {
+                "id": job_id,
+                "assetId": asset_id,
+                "resourceId": resource_id,
+                "title": title or os.path.basename(source_path),
+                "sourcePath": source_path,
+                "outputPath": out_path,
+                "presetId": preset_id,
+                "presetName": preset["name"],
+                "status": "queued",
+                "progress": 0.0,
+                "fps": 0.0,
+                "speed": "",
+                "eta": "Queued",
+                "sourceBytes": os.path.getsize(source_path),
+                "outputBytes": 0,
+                "error": None,
+                "createdDate": time.time(),
+                "finishedDate": None,
+            }
             self._jobs[job_id] = job
             self.db.upsert_transcode_job(job)
         self._queue.put(job_id)
@@ -278,6 +295,36 @@ class HardwareTranscoder:
             self._jobs.pop(job_id, None)
             self.db.delete_transcode_job(job_id)
             return True
+
+    def shutdown(self) -> None:
+        """Gracefully stops any running FFmpeg process and cleans up partial output files."""
+        self._shutdown_event.set()
+        proc = None
+        tmp_out = None
+        with self.lock:
+            if self._active_job_id:
+                self._cancel_ids.add(self._active_job_id)
+            proc = self._active_proc
+            tmp_out = self._active_tmp_out
+        try:
+            self._queue.put_nowait(None)
+        except Exception:
+            pass
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        if tmp_out and os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
 
     def _build_ffmpeg_args(self, source_path: str, output_path: str, preset_id: str, probe: Optional[Dict]) -> List[str]:
         caps = self.get_capabilities()
@@ -336,8 +383,10 @@ class HardwareTranscoder:
         return cmd
 
     def _worker(self):
-        while True:
+        while not self._shutdown_event.is_set():
             job_id = self._queue.get()
+            if job_id is None or self._shutdown_event.is_set():
+                break
             with self.lock:
                 job = self._jobs.get(job_id)
                 if not job or job_id in self._cancel_ids or job["status"] != "queued":
@@ -348,21 +397,36 @@ class HardwareTranscoder:
                 self.db.upsert_transcode_job(job)
 
             tmp_out = job["outputPath"] + ".part" + os.path.splitext(job["outputPath"])[1]
+            with self.lock:
+                self._active_tmp_out = tmp_out
             try:
                 probe = probe_media_file(job["sourcePath"])
                 total_dur = float(probe.get("durationSeconds") or 0.0) if probe else 0.0
                 cmd = self._build_ffmpeg_args(job["sourcePath"], tmp_out, job["presetId"], probe)
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=SUBPROCESS_FLAGS,
-                )
+
+                # RACE-02: re-check cancellation after probe_media_file() before spawning FFmpeg
                 with self.lock:
+                    if job_id in self._cancel_ids or self._shutdown_event.is_set():
+                        job["status"] = "cancelled"
+                        job["eta"] = "Cancelled"
+                        job["finishedDate"] = time.time()
+                        self.db.upsert_transcode_job(job)
+                        continue
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=SUBPROCESS_FLAGS,
+                    )
                     self._active_proc = proc
+                    if job_id in self._cancel_ids or self._shutdown_event.is_set():
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
 
                 stderr_lines: List[str] = []
                 def _drain_stderr():
@@ -467,4 +531,5 @@ class HardwareTranscoder:
                 with self.lock:
                     self._active_proc = None
                     self._active_job_id = None
+                    self._active_tmp_out = None
                     self._cancel_ids.discard(job_id)

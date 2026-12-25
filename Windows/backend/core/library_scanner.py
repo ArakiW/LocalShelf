@@ -14,6 +14,8 @@ live exclusively under the catalog directory (%LOCALAPPDATA%\\LocalShelfCatalog)
 """
 
 import io
+import logging
+import mmap
 import os
 import re
 import json
@@ -24,7 +26,10 @@ import threading
 import traceback
 import subprocess
 from collections import defaultdict
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from PIL import Image, ImageOps
 
@@ -112,6 +117,15 @@ def fmt_timestamp(seconds: float) -> str:
     h, rem = divmod(seconds, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def _safe_date_str(ts: Optional[float]) -> str:
+    if not ts:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError, TypeError):
+        return ""
 
 
 def has_cjk(text: str) -> bool:
@@ -267,30 +281,72 @@ def extract_video_frame(video_path: str, size: int) -> Optional[Image.Image]:
 # Thumbnails (written only to the catalog directory)
 # ----------------------------------------------------------------------
 
+class _MmapSliceReader:
+    """Zero-copy read-only file-like window into an mmap object starting at `start`."""
+
+    def __init__(self, mm: mmap.mmap, start: int, length: int):
+        self._mm = mm
+        self._start = start
+        self._len = max(0, length - start)
+        self._pos = 0
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self._pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self._len + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        self._pos = max(0, min(self._len, new_pos))
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self._len:
+            return b""
+        if size is None or size < 0:
+            end = self._len
+        else:
+            end = min(self._len, self._pos + size)
+        chunk = self._mm[self._start + self._pos : self._start + end]
+        self._pos = end
+        return chunk
+
+
 def extract_embedded_jpeg(path: str) -> Optional[Image.Image]:
     """Most RAW containers (ARW, NEF, DNG, CR3, ORF, RW2) embed full-size JPEG previews; pick the largest."""
     try:
+        file_size = os.path.getsize(path)
+        if file_size <= 0:
+            return None
         with open(path, "rb") as f:
-            data = f.read()
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                best, best_px = None, 0
+                pos, tried = 0, 0
+                while tried < 12:
+                    pos = mm.find(b"\xff\xd8\xff", pos)
+                    if pos < 0:
+                        break
+                    tried += 1
+                    try:
+                        reader = _MmapSliceReader(mm, pos, file_size)
+                        img = Image.open(reader)
+                        px = img.size[0] * img.size[1]
+                        if px > best_px:
+                            img.load()
+                            best, best_px = img, px
+                        else:
+                            img.close()
+                    except Exception:
+                        pass
+                    pos += 3
+                return best
     except OSError:
         return None
-    best, best_px = None, 0
-    pos, tried = 0, 0
-    while tried < 12:
-        pos = data.find(b"\xff\xd8\xff", pos)
-        if pos < 0:
-            break
-        tried += 1
-        try:
-            img = Image.open(io.BytesIO(data[pos:]))
-            px = img.size[0] * img.size[1]
-            if px > best_px:
-                img.load()
-                best, best_px = img, px
-        except Exception:
-            pass
-        pos += 3
-    return best
 
 
 def extract_audio_cover(path: str) -> Optional[Image.Image]:
@@ -371,16 +427,24 @@ def make_thumbnail(source_path: str, cache_dir: str, res_id: str, size: int) -> 
         return None
     img = img.convert("RGB")
     img.thumbnail((size, size), Image.Resampling.LANCZOS)
-    tmp = f"{cache_path}.{threading.get_ident()}.tmp"
-    img.save(tmp, "JPEG", quality=85)
-    os.replace(tmp, cache_path)
+    tmp = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        img.save(tmp, "JPEG", quality=85)
+        os.replace(tmp, cache_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return cache_path
 
 
 def extract_embedded_subtitle_vtt(video_path: str, stream_idx: int, cache_dir: str, res_id: str) -> Optional[str]:
     """
     On-demand read-only extraction of an embedded text subtitle stream (MKV/MP4 SRT/ASS/WebVTT)
-    via local ffmpeg, cached inside LocalShelfCatalog/subcache/ (strictly ADR-001 compliant).
+    via local ffmpeg, cached atomically inside LocalShelfCatalog/subcache/ (strictly ADR-001 compliant).
     """
     ffmpeg = find_ffmpeg_tool("ffmpeg")
     if not ffmpeg or not os.path.isfile(video_path):
@@ -394,20 +458,28 @@ def extract_embedded_subtitle_vtt(video_path: str, stream_idx: int, cache_dir: s
                 return f.read()
     except OSError:
         pass
+    tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp.vtt"
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-i", video_path,
         "-map", f"0:s:{max(0, int(stream_idx))}",
         "-f", "webvtt",
-        cache_path,
+        tmp_path,
     ]
     try:
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=25, creationflags=SUBPROCESS_FLAGS)
-        if r.returncode == 0 and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 6:
+        if r.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 6:
+            os.replace(tmp_path, cache_path)
             with open(cache_path, "r", encoding="utf-8", errors="replace") as f:
                 return f.read()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Embedded subtitle extraction failed for %s stream %s: %s", video_path, stream_idx, exc)
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
     return None
 
 
@@ -475,7 +547,8 @@ class LibraryScanner:
         started = time.time()
         if not os.path.isdir(root_path):
             raise FileNotFoundError(f"Folder not reachable: {root_path}")
-        catalog_norm = os.path.normcase(os.path.abspath(self.catalog_dir))
+        catalog_real = os.path.normcase(os.path.realpath(self.catalog_dir)).rstrip("\\/")
+        catalog_prefix = catalog_real + os.sep
 
         dirs: Dict[str, List[os.DirEntry]] = {}
         dir_sigs: Dict[str, Tuple[float, int]] = {}
@@ -484,7 +557,8 @@ class LibraryScanner:
         stack = [root_path]
         while stack:
             current = stack.pop()
-            if os.path.normcase(os.path.abspath(current)).startswith(catalog_norm):
+            cur_real = os.path.normcase(os.path.realpath(current)).rstrip("\\/")
+            if cur_real == catalog_real or cur_real.startswith(catalog_prefix):
                 continue
             try:
                 dir_mt = os.path.getmtime(current)
@@ -520,13 +594,25 @@ class LibraryScanner:
         skipped_dirs = 0
 
         if can_incremental:
+            combined_check = getattr(self.db, "root_needs_full_rescan", None)
+            if callable(combined_check):
+                if combined_check(root_id, deleted_dirs):
+                    can_incremental = False
+            else:
+                # Fallback if running against an older CatalogDatabase without root_needs_full_rescan
+                if self._root_has_legacy_null_dir_paths(root_id):
+                    can_incremental = False
+                elif deleted_dirs and self._deleted_dirs_affect_series_or_albums(root_id, deleted_dirs):
+                    can_incremental = False
+
+        if can_incremental:
             for dp, sig in dir_sigs.items():
                 old = prev_sigs.get(dp)
                 if old and abs(old[0] - sig[0]) < 1e-3 and old[1] == sig[1]:
                     skipped_dirs += 1
                 else:
                     dirty_dirs.append(dp)
-            # If any dirty/deleted dir contains audio/series-like files, fall back to full rebuild so multi-dir series/albums stay exact
+            # If any dirty dir contains audio/series-like files, fall back to full rebuild so multi-dir series/albums stay exact
             for dp in dirty_dirs:
                 exts = {os.path.splitext(e.name)[1].lower() for e in dirs.get(dp, [])}
                 if exts & AUDIO_EXTENSIONS:
@@ -539,10 +625,9 @@ class LibraryScanner:
             films: List[Dict] = []
             episodes: List[Dict] = []
             tracks: List[Dict] = []
-            self._current_root_id = root_id
             for d in dirty_dirs:
                 try:
-                    self._classify_directory(d, dirs[d], photos, films, episodes, tracks)
+                    self._classify_directory(d, dirs[d], photos, films, episodes, tracks, root_id=root_id)
                 except Exception:
                     errors += 1
                     traceback.print_exc()
@@ -574,10 +659,9 @@ class LibraryScanner:
         films = []
         episodes = []
         tracks = []
-        self._current_root_id = root_id
         for d, entries in dirs.items():
             try:
-                self._classify_directory(d, entries, photos, films, episodes, tracks)
+                self._classify_directory(d, entries, photos, films, episodes, tracks, root_id=root_id)
             except Exception:
                 errors += 1
                 traceback.print_exc()
@@ -586,9 +670,9 @@ class LibraryScanner:
         for a in photos + films:
             a["dirPath"] = a.get("payload", {}).get("folderPath") or ""
             assets.append(a)
-        series_assets = self._build_series(episodes)
+        series_assets = self._build_series(episodes, root_id=root_id)
         assets.extend(series_assets)
-        album_assets = self._build_albums(tracks)
+        album_assets = self._build_albums(tracks, root_id=root_id)
         assets.extend(album_assets)
 
         summary = {
@@ -608,12 +692,50 @@ class LibraryScanner:
         self.db.replace_root_contents(root_id, assets, summary, dir_signatures=dir_sigs)
         return "full", summary
 
+    def _root_has_legacy_null_dir_paths(self, root_id: str) -> bool:
+        helper = getattr(self.db, "has_legacy_null_dir_paths", None)
+        if callable(helper):
+            return bool(helper(root_id))
+        try:
+            with self.db.lock:
+                row = self.db.conn.execute(
+                    "SELECT 1 FROM asset_payload WHERE root_id = ? AND (dir_path IS NULL OR dir_path = '') "
+                    "AND kind IN ('photo', 'film') LIMIT 1;",
+                    (root_id,),
+                ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    def _deleted_dirs_affect_series_or_albums(self, root_id: str, deleted_dirs: List[str]) -> bool:
+        helper = getattr(self.db, "deleted_dirs_affect_non_photo_film", None)
+        if callable(helper):
+            return bool(helper(root_id, deleted_dirs))
+        del_norms = [os.path.normcase(os.path.abspath(dp)).rstrip("\\/") for dp in deleted_dirs]
+        for kind in ("series", "album"):
+            items, _ = self.db.get_payloads_readonly(kind)
+            for item in items:
+                if item.get("rootId") != root_id:
+                    continue
+                fp = item.get("folderPath")
+                if not fp:
+                    return True
+                fp_norm = os.path.normcase(os.path.abspath(fp)).rstrip("\\/")
+                for dn in del_norms:
+                    if (
+                        dn == fp_norm
+                        or dn.startswith(fp_norm + os.sep)
+                        or fp_norm.startswith(dn + os.sep)
+                    ):
+                        return True
+        return False
+
     def scan_root(self, root_id: str, root_path: str) -> Tuple[List[Dict], Dict]:
-        """Backward-compatible helper returning (assets, summary)."""
+        """Backward-compatible helper that commits a full scan and returns ([], summary)."""
         _, summary = self.scan_and_commit_root(root_id, root_path, force_full=True)
         return [], summary
 
-    def _classify_directory(self, d, entries, photos, films, episodes, tracks):
+    def _classify_directory(self, d, entries, photos, films, episodes, tracks, root_id: Optional[str] = None):
         by_ext: Dict[str, List[os.DirEntry]] = defaultdict(list)
         for e in entries:
             ext = os.path.splitext(e.name)[1].lower()
@@ -645,11 +767,16 @@ class LibraryScanner:
         artwork_only = bool((feature_videos and not photo_dominant_dir) or audio_entries or nfo_entries)
 
         if non_poster_images and not artwork_only:
-            photos.extend(self._build_photos(d, non_poster_images, live_videos))
+            photos.extend(self._build_photos(d, non_poster_images, live_videos, root_id=root_id))
 
-        self._single_feature = len(feature_videos) == 1
+        single_feature = len(feature_videos) == 1
         for e in feature_videos:
-            item = self._parse_video(d, e, image_entries, subtitle_entries, nfo_entries, photo_dominant_dir=photo_dominant_dir)
+            item = self._parse_video(
+                d, e, image_entries, subtitle_entries, nfo_entries,
+                photo_dominant_dir=photo_dominant_dir,
+                single_feature=single_feature,
+                root_id=root_id,
+            )
             if item is None:
                 continue
             if item["kind"] == "film":
@@ -674,7 +801,7 @@ class LibraryScanner:
             return model
         return f"{make.split()[0].title()} {model}"
 
-    def _build_photos(self, d, image_entries, live_videos) -> List[Dict]:
+    def _build_photos(self, d, image_entries, live_videos, root_id: Optional[str] = None) -> List[Dict]:
         def derivative(name):
             return os.path.splitext(name)[0] != self.photo_engine.extract_stem(name)
         ordered = sorted(image_entries, key=lambda e: (derivative(e.name), e.name.lower()))
@@ -706,15 +833,15 @@ class LibraryScanner:
             for alt in p["components"]["raw"][1:]:
                 resources.append((resource_id(alt), alt, "rawComponent", sizes.get(alt, 0)))
 
-            meta["isBurstLead"] = p.get("isBurstLead", False)
-            meta["burstGroupId"] = p.get("burstGroupId")
             burst = stable_id("burst", d, p["burstGroupId"]) if p.get("burstGroupId") else None
+            meta["isBurstLead"] = p.get("isBurstLead", False)
+            meta["burstGroupId"] = burst
             taken = p["creationDate"]
             ext = os.path.splitext(primary)[1].lower()
             is_browser_img = ext in (".jpg", ".jpeg", ".png", ".webp")
             payload = {
                 "assetId": asset_id,
-                "rootId": getattr(self, "_current_root_id", None),
+                "rootId": root_id,
                 "title": os.path.splitext(os.path.basename(primary))[0],
                 "filename": os.path.basename(primary),
                 "folder": folder,
@@ -742,8 +869,10 @@ class LibraryScanner:
                 "thumbUrl": thumb_url(primary_res, 480),
                 "componentCount": len(resources),
             }
-            body = " ".join(str(x) for x in [payload["filename"], folder, payload["camera"], payload["lens"],
-                                             time.strftime("%Y-%m-%d", time.localtime(taken)) if taken else ""] if x)
+            body = " ".join(str(x) for x in [
+                payload["filename"], folder, payload["camera"], payload["lens"],
+                _safe_date_str(taken),
+            ] if x)
             out.append({
                 "assetId": asset_id, "kind": "photo", "title": payload["title"], "sortKey": taken,
                 "payload": payload, "resources": resources, "photoMeta": meta,
@@ -794,7 +923,17 @@ class LibraryScanner:
         except Exception:
             return None
 
-    def _parse_video(self, d, entry, image_entries, subtitle_entries, nfo_entries, photo_dominant_dir: bool = False) -> Optional[Dict]:
+    def _parse_video(
+        self,
+        d,
+        entry,
+        image_entries,
+        subtitle_entries,
+        nfo_entries,
+        photo_dominant_dir: bool = False,
+        single_feature: bool = False,
+        root_id: Optional[str] = None,
+    ) -> Optional[Dict]:
         path = entry.path
         stem, ext = os.path.splitext(entry.name)
         try:
@@ -808,7 +947,7 @@ class LibraryScanner:
         res_id = resource_id(path)
         nfo_names = {e.name.lower(): e.path for e in nfo_entries}
         own_nfo = nfo_names.get(stem.lower() + ".nfo")
-        subs = self._subtitles_for(stem, subtitle_entries, single_video=self._single_feature)
+        subs = self._subtitles_for(stem, subtitle_entries, single_video=single_feature)
 
         is_clip = bool(photo_dominant_dir or is_camera_clip_filename(entry.name))
         ep = None if is_clip else self.parser.detect_episode(entry.name)
@@ -885,7 +1024,7 @@ class LibraryScanner:
 
         payload = {
             "assetId": asset_id,
-            "rootId": getattr(self, "_current_root_id", None),
+            "rootId": root_id,
             "title": title,
             "originalTitle": nfo.get("originalTitle"),
             "year": year,
@@ -950,7 +1089,7 @@ class LibraryScanner:
             })
         return out
 
-    def _build_series(self, episodes: List[Dict]) -> List[Dict]:
+    def _build_series(self, episodes: List[Dict], root_id: Optional[str] = None) -> List[Dict]:
         groups: Dict[str, List[Dict]] = defaultdict(list)
         for ep in episodes:
             groups[ep["seriesKey"]].append(ep)
@@ -991,7 +1130,7 @@ class LibraryScanner:
             poster_url = thumb_url(poster_res, 720) if poster_res else (thumb_url(eps[0]["resourceId"], 480) if eps else None)
             payload = {
                 "id": asset_id, "assetId": asset_id,
-                "rootId": getattr(self, "_current_root_id", None),
+                "rootId": root_id,
                 "title": title,
                 "originalTitle": nfo.get("originalTitle") or title,
                 "creator": creator or "—",
@@ -1078,7 +1217,7 @@ class LibraryScanner:
             return f"{codec} {sample_rate / 1000:g}kHz / {round(bitrate / 1000)} kbps"
         return codec
 
-    def _build_albums(self, tracks: List[Dict]) -> List[Dict]:
+    def _build_albums(self, tracks: List[Dict], root_id: Optional[str] = None) -> List[Dict]:
         groups: Dict[Tuple, List[Dict]] = defaultdict(list)
         for t in tracks:
             if t["album"]:
@@ -1127,7 +1266,7 @@ class LibraryScanner:
                     genres.append(t["genre"])
             payload = {
                 "id": asset_id, "assetId": asset_id,
-                "rootId": getattr(self, "_current_root_id", None),
+                "rootId": root_id,
                 "title": album_title, "artist": artist,
                 "year": min(years) if years else None,
                 "genre": " / ".join(genres[:3]) or "—",

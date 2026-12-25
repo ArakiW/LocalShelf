@@ -8,7 +8,7 @@ on:
 
 jobs:
   frontend:
-    name: Frontend Typecheck & Vite Build
+    name: Frontend Typecheck, Electron Syntax & Vite Build
     runs-on: windows-latest
     defaults:
       run:
@@ -22,25 +22,24 @@ jobs:
           cache-dependency-path: Windows/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
+      - run: node --check electron/main.cjs
+      - run: node --check electron/preload.cjs
       - run: npm run build
 
   backend-checks:
-    name: Backend Syntax, Taxonomy & Geocoder Checks
+    name: Backend Syntax, Unit Tests, Taxonomy & Geocoder Checks
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install minimal CI dependencies (zero-ONNX)
+        run: python -m pip install --disable-pip-version-check --only-binary=:all: numpy pillow
       - name: Compile all Python modules
-        run: |
-          python -m py_compile Windows/backend/server.py Windows/backend/cli.py `
-            Windows/backend/core/database.py Windows/backend/core/geocoder.py `
-            Windows/backend/core/library_scanner.py Windows/backend/core/media_parser.py `
-            Windows/backend/core/network_nodes.py Windows/backend/core/photo_pairing.py `
-            Windows/backend/core/sample_library.py Windows/backend/core/storage.py `
-            Windows/backend/core/transcoder.py Windows/backend/core/visual_dedup.py `
-            Windows/backend/models/bioclip2_onnx.py Scripts/download_model.py
+        run: python -m compileall -q Windows/backend Scripts
+      - name: Run zero-ONNX backend unit & security regression tests
+        run: python -u Windows/backend/tests/test_unit_core.py
       - name: Verify 325-species taxonomy & offline reverse geocoder
         run: |
           python -c "

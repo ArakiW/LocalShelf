@@ -7,6 +7,7 @@ Zero external networking dependencies (uses Python stdlib urllib.request).
 Strictly read-only (ADR-001).
 """
 
+import base64
 import os
 import json
 import time
@@ -46,7 +47,7 @@ class NetworkNodeManager:
             body = resp.read().decode("utf-8", errors="replace")
             return resp.status, json.loads(body) if body.strip().startswith(("{", "[")) else {"raw": body[:200]}
 
-    def test_node_config(self, node_type: str, url: str, api_key: str = "") -> Dict:
+    def test_node_config(self, node_type: str, url: str, api_key: str = "", username: str = "") -> Dict:
         started = time.time()
         node_type = (node_type or "").lower()
         url = (url or "").strip()
@@ -84,10 +85,18 @@ class NetworkNodeManager:
             return {"ok": False, "status": "OFFLINE", "latencyMs": 0, "message": "URL must start with http://, https://, or \\\\server\\share", "info": {}}
 
         base = url.rstrip("/")
-        headers = {"User-Agent": "LocalShelf-Windows/1.2"}
-        if api_key:
-            headers["x-api-key"] = api_key
-            headers["Accept"] = "application/json"
+        headers = {"User-Agent": "LocalShelf-Windows/1.4"}
+        if node_type == "immich":
+            if api_key:
+                headers["x-api-key"] = api_key
+                headers["Accept"] = "application/json"
+        else:
+            if username:
+                token = base64.b64encode(f"{username}:{api_key}".encode("utf-8")).decode("ascii")
+                headers["Authorization"] = f"Basic {token}"
+            elif api_key:
+                headers["x-api-key"] = api_key
+                headers["Accept"] = "application/json"
 
         if node_type == "immich":
             try:
@@ -171,6 +180,11 @@ class NetworkNodeManager:
         node = self.db.get_network_node_secret(node_id)
         if not node:
             raise KeyError("Unknown network node")
-        res = self.test_node_config(node["node_type"], node["url"], node.get("api_key") or "")
+        res = self.test_node_config(
+            node["node_type"],
+            node["url"],
+            node.get("api_key") or "",
+            username=node.get("username") or "",
+        )
         self.db.update_network_node_status(node_id, res["status"], res["latencyMs"], res.get("info") or {})
         return {"id": node_id, **res}

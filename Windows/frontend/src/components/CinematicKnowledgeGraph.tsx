@@ -1,26 +1,14 @@
 import React, { useMemo, useState } from 'react';
-import { Layers, Film, Award, Sparkles, User, Clapperboard, Search } from 'lucide-react';
-
-interface CreatorWork {
-  assetId?: string;
-  title: string;
-  kind?: string;
-  year?: number | null;
-  quality?: string | null;
-  hdr?: string | null;
-  edition?: string | null;
-  poster?: string | null;
-  genres?: string[];
-}
-
-interface Creator {
-  name: string;
-  role: string;
-  worksCount: number;
-  topGenres: string[];
-  notableWorks: string[];
-  works?: CreatorWork[];
-}
+import { Award, Clapperboard, Film, Layers, RotateCcw, Sparkles, User } from 'lucide-react';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Panel,
+  SearchInput,
+  StudioHeader,
+} from './ui';
+import type { Creator, CreatorWork } from '../types';
 
 interface Props {
   creators?: Creator[];
@@ -32,7 +20,12 @@ const DEFAULT_CREATORS: Creator[] = [
     role: 'Director / 导演',
     worksCount: 4,
     topGenres: ['Sci-Fi / 科幻', 'Mystery / 悬疑', 'Drama / 剧情'],
-    notableWorks: ['Interstellar (星际穿越)', 'Inception (盗梦空间)', 'Oppenheimer (奥本海默)', 'Tenet (信条)'],
+    notableWorks: [
+      'Interstellar (星际穿越)',
+      'Inception (盗梦空间)',
+      'Oppenheimer (奥本海默)',
+      'Tenet (信条)',
+    ],
     works: [
       { title: 'Interstellar (星际穿越)', year: 2014, quality: '4K', hdr: 'HDR10', edition: 'IMAX Edition', genres: ['Sci-Fi'] },
       { title: 'Inception (盗梦空间)', year: 2010, quality: '4K', hdr: 'HDR10', edition: 'BluRay Remux', genres: ['Sci-Fi', 'Mystery'] },
@@ -45,7 +38,12 @@ const DEFAULT_CREATORS: Creator[] = [
     role: 'Director / 导演',
     worksCount: 4,
     topGenres: ['Sci-Fi / 科幻', 'Cyberpunk / 赛博朋克', 'Drama / 剧情'],
-    notableWorks: ['Blade Runner 2049 (银翼杀手2049)', 'Dune (沙丘)', 'Arrival (降临)', 'Sicario (边境杀手)'],
+    notableWorks: [
+      'Blade Runner 2049 (银翼杀手2049)',
+      'Dune (沙丘)',
+      'Arrival (降临)',
+      'Sicario (边境杀手)',
+    ],
     works: [
       { title: 'Blade Runner 2049 (银翼杀手2049)', year: 2017, quality: '4K', hdr: 'HDR10', edition: 'Director Cut', genres: ['Cyberpunk'] },
       { title: 'Dune (沙丘)', year: 2021, quality: '4K', hdr: 'Dolby Vision', edition: 'IMAX', genres: ['Sci-Fi'] },
@@ -75,7 +73,21 @@ export const CinematicKnowledgeGraph: React.FC<Props> = ({ creators = DEFAULT_CR
     filteredCreators.find((c) => c.name === selectedName) || filteredCreators[0] || creators[0];
 
   if (!selectedCreator) {
-    return <div className="text-sm text-slate-400">本地 NFO 元数据中尚未解析到导演或制作公司信息。</div>;
+    return (
+      <div className="space-y-4">
+        <StudioHeader
+          icon={Layers}
+          title="影视分类宇宙与知识图谱"
+          subtitleEn="Cinematic Knowledge Graph"
+          description="基于本地 NFO 实时构建的导演 · 制作公司 · 流派 · 本地实盘作品拓扑星图"
+        />
+        <EmptyState
+          icon={<Layers className="w-5 h-5" />}
+          title="尚未解析到导演或制作公司信息"
+          description="挂载包含 Kodi NFO 元数据的本地影视目录后，系统会自动构建创作者与作品关系拓扑。"
+        />
+      </div>
+    );
   }
 
   const worksList: CreatorWork[] =
@@ -85,17 +97,15 @@ export const CinematicKnowledgeGraph: React.FC<Props> = ({ creators = DEFAULT_CR
 
   const genres = selectedCreator.topGenres.filter((g) => g && g !== '—').slice(0, 4);
 
-  // Build radial SVG constellation positions (center creator + inner genres ring + outer works ring)
+  // Radial SVG constellation coordinates (center creator + inner genres + outer works)
   const cx = 310;
   const cy = 155;
   const workNodes = worksList.slice(0, 8).map((w, idx, arr) => {
     const angle = (idx / Math.max(1, arr.length)) * Math.PI * 2 - Math.PI / 2;
-    const rx = 215;
-    const ry = 112;
     return {
       work: w,
-      x: cx + Math.cos(angle) * rx,
-      y: cy + Math.sin(angle) * ry,
+      x: cx + Math.cos(angle) * 215,
+      y: cy + Math.sin(angle) * 112,
     };
   });
   const genreNodes = genres.map((g, idx, arr) => {
@@ -107,122 +117,179 @@ export const CinematicKnowledgeGraph: React.FC<Props> = ({ creators = DEFAULT_CR
     };
   });
 
+  const centerLabel = (() => {
+    const base = selectedCreator.name.split('(')[0].trim();
+    const parts = base.split(/\s+/);
+    if (base.length <= 12) return base;
+    if (parts.length >= 2) return parts[parts.length - 1];
+    return `${base.slice(0, 11)}…`;
+  })();
+
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <Layers className="w-6 h-6 text-indigo-400" />
-            <h2 className="text-xl font-bold text-white tracking-tight">影视分类宇宙与知识图谱 (Cinematic Knowledge Graph)</h2>
-          </div>
-          <p className="text-xs text-slate-400 mt-1">
-            基于本地 NFO 实时构建的导演 · 制作公司 · 流派 · 本地实盘作品拓扑星图
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2" />
-            <input
+    <div className="space-y-4">
+      <StudioHeader
+        icon={Layers}
+        title="影视分类宇宙与知识图谱"
+        subtitleEn="Cinematic Knowledge Graph"
+        description="基于本地 NFO 实时构建的导演 · 制作公司 · 流派 · 本地实盘作品拓扑星图"
+        actions={
+          <>
+            <SearchInput
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={setQuery}
               placeholder="筛选导演、片厂、作品..."
-              className="pl-8 pr-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white w-56 focus:outline-none focus:border-indigo-400 select-text"
+              className="w-56"
             />
-          </div>
-          <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 flex items-center gap-1.5 shrink-0">
-            <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-            {creators.length} 节点
-          </span>
-        </div>
-      </div>
+            <Badge
+              tone="accent"
+              mono
+              icon={<Sparkles className="w-3 h-3" aria-hidden="true" />}
+            >
+              {creators.length} 节点
+            </Badge>
+          </>
+        }
+      />
 
-      {/* Main Graph Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Creator List */}
-        <div className="lg:col-span-4 space-y-3">
-          <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-            <User className="w-4 h-4 text-indigo-400" />
-            核心创作者网络 ({filteredCreators.length})
-          </h3>
-
-          <div className="space-y-2.5 max-h-[600px] overflow-y-auto pr-1">
-            {filteredCreators.map((creator) => {
-              const isSelected = creator.name === selectedCreator.name;
-              return (
-                <div
-                  key={creator.name}
-                  onClick={() => {
-                    setSelectedName(creator.name);
-                    setActiveWorkTitle(null);
-                  }}
-                  className={`p-3.5 rounded-2xl border cursor-pointer transition-all ${
-                    isSelected
-                      ? 'bg-slate-900 border-indigo-500/60 shadow-lg shadow-indigo-500/10'
-                      : 'bg-slate-900/40 border-slate-800/80 hover:bg-slate-900/80 hover:border-slate-700'
-                  }`}
+        <Panel
+          variant="surface"
+          padding="md"
+          className="lg:col-span-4 flex flex-col"
+          icon={<User className="w-4 h-4 text-accent" />}
+          title={`核心创作者网络 (${filteredCreators.length})`}
+        >
+          {filteredCreators.length === 0 ? (
+            <EmptyState
+              compact
+              icon={<User className="w-4 h-4" />}
+              title="无匹配创作者"
+              action={
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  leftIcon={<RotateCcw className="w-3 h-3" />}
+                  onClick={() => setQuery('')}
                 >
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <span className="text-sm font-bold text-white truncate">{creator.name}</span>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
-                      {creator.role.split('/')[0].trim()}
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap gap-1 mb-2">
-                    {creator.topGenres.slice(0, 3).map((g, i) => (
-                      <span key={i} className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
-                        {g}
+                  重置筛选
+                </Button>
+              }
+            />
+          ) : (
+            <div className="space-y-2 max-h-[580px] overflow-y-auto pr-1">
+              {filteredCreators.map((creator) => {
+                const isSelected = creator.name === selectedCreator.name;
+                return (
+                  <button
+                    key={creator.name}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      setSelectedName(creator.name);
+                      setActiveWorkTitle(null);
+                    }}
+                    className={`w-full text-left p-3 rounded-xl border transition-colors duration-150 ease-studio ${
+                      isSelected
+                        ? 'bg-accent-tint border-accent-border'
+                        : 'bg-inset border-border-subtle hover:bg-elevated hover:border-border-default'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-[13px] font-semibold text-ink-primary truncate">
+                        {creator.name}
                       </span>
-                    ))}
-                  </div>
+                      <Badge tone="neutral" size="xs" mono>
+                        {creator.role.split('/')[0].trim()}
+                      </Badge>
+                    </div>
 
-                  <div className="text-[11px] text-slate-400 flex items-center gap-2">
-                    <Clapperboard className="w-3.5 h-3.5 text-slate-500" />
-                    <span>本地收录 {creator.worksCount} 部作品</span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+                    <div className="flex flex-wrap gap-1 mb-2">
+                      {creator.topGenres.slice(0, 3).map((g, i) => (
+                        <Badge key={i} tone={isSelected ? 'accent' : 'neutral'} size="xs">
+                          {g}
+                        </Badge>
+                      ))}
+                    </div>
 
-        {/* Creator Constellation SVG + Real Works Metadata */}
-        <div className="lg:col-span-8 bg-slate-900/60 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-5">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-4">
+                    <div className="text-[11px] text-ink-muted flex items-center gap-1.5 tabular-nums">
+                      <Clapperboard className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>本地收录 {creator.worksCount} 部作品</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </Panel>
+
+        {/* Constellation SVG + Local Works Grid */}
+        <Panel variant="surface" padding="lg" className="lg:col-span-8 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
             <div className="min-w-0">
-              <span className="text-xs font-mono text-indigo-400 uppercase tracking-widest">
+              <div className="text-[11px] font-mono text-accent uppercase tracking-wider">
                 {selectedCreator.role}
-              </span>
-              <h3 className="text-2xl font-extrabold text-white mt-1 truncate">
+              </div>
+              <h2 className="text-lg font-semibold text-ink-primary mt-0.5 truncate select-text">
                 {selectedCreator.name}
-              </h3>
+              </h2>
             </div>
-            <div className="px-3 py-1 rounded-xl bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-xs font-bold flex items-center gap-1.5 shrink-0">
-              <Award className="w-4 h-4 text-indigo-400" />
+            <Badge
+              tone="accent"
+              mono
+              icon={<Award className="w-3.5 h-3.5" aria-hidden="true" />}
+            >
               {selectedCreator.worksCount} 部关联作品
-            </div>
+            </Badge>
           </div>
 
-          {/* Interactive SVG Constellation Relationship Graph */}
-          <div className="rounded-2xl bg-slate-950/90 border border-slate-800 p-2 overflow-hidden">
-            <svg viewBox="0 0 620 310" className="w-full h-64 select-none">
+          {/* Interactive Keyboard-Accessible SVG Constellation Graph */}
+          <div className="rounded-xl bg-inset border border-border-subtle p-2 overflow-hidden">
+            <svg
+              viewBox="0 0 620 310"
+              role="img"
+              aria-label={`${selectedCreator.name} 作品关系星图`}
+              className="w-full h-64 select-none"
+            >
               <defs>
                 <radialGradient id="lsGraphGlow" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="rgba(99,102,241,0.28)" />
-                  <stop offset="100%" stopColor="rgba(15,23,42,0)" />
+                  <stop offset="0%" stopColor="rgba(56,189,248,0.18)" />
+                  <stop offset="100%" stopColor="rgba(12,16,23,0)" />
                 </radialGradient>
               </defs>
               <rect width="620" height="310" fill="url(#lsGraphGlow)" />
 
               {/* Orbital guides */}
-              <ellipse cx={cx} cy={cy} rx={105} ry={62} fill="none" stroke="rgba(99,102,241,0.18)" strokeDasharray="3 4" />
-              <ellipse cx={cx} cy={cy} rx={215} ry={112} fill="none" stroke="rgba(56,189,248,0.15)" strokeDasharray="4 6" />
+              <ellipse
+                cx={cx}
+                cy={cy}
+                rx={105}
+                ry={62}
+                fill="none"
+                stroke="rgba(148,163,184,0.18)"
+                strokeDasharray="3 4"
+              />
+              <ellipse
+                cx={cx}
+                cy={cy}
+                rx={215}
+                ry={112}
+                fill="none"
+                stroke="rgba(56,189,248,0.18)"
+                strokeDasharray="4 6"
+              />
 
               {/* Spokes to genres */}
               {genreNodes.map((g, i) => (
-                <line key={`gl-${i}`} x1={cx} y1={cy} x2={g.x} y2={g.y} stroke="rgba(129,140,248,0.35)" strokeWidth="1.2" />
+                <line
+                  key={`gl-${i}`}
+                  x1={cx}
+                  y1={cy}
+                  x2={g.x}
+                  y2={g.y}
+                  stroke="rgba(139,155,176,0.32)"
+                  strokeWidth="1.2"
+                />
               ))}
 
               {/* Spokes to works */}
@@ -235,44 +302,62 @@ export const CinematicKnowledgeGraph: React.FC<Props> = ({ creators = DEFAULT_CR
                     y1={cy}
                     x2={n.x}
                     y2={n.y}
-                    stroke={isAct ? 'rgba(56,189,248,0.9)' : 'rgba(56,189,248,0.28)'}
+                    stroke={isAct ? 'rgba(56,189,248,0.92)' : 'rgba(56,189,248,0.28)'}
                     strokeWidth={isAct ? 2.2 : 1.2}
                   />
                 );
               })}
 
-              {/* Genre pills */}
+              {/* Genre nodes */}
               {genreNodes.map((g, i) => (
                 <g key={`gn-${i}`}>
-                  <circle cx={g.x} cy={g.y} r="5" fill="#818cf8" />
-                  <text x={g.x} y={g.y - 9} textAnchor="middle" fill="#a5b4fc" fontSize="9.5" fontWeight="600">
+                  <circle cx={g.x} cy={g.y} r="4.5" fill="#8b9bb0" />
+                  <text
+                    x={g.x}
+                    y={g.y - 9}
+                    textAnchor="middle"
+                    fill="#cbd5e1"
+                    fontSize="10"
+                    fontWeight="600"
+                  >
                     {g.label.split('/')[0].trim().slice(0, 16)}
                   </text>
                 </g>
               ))}
 
-              {/* Work nodes */}
+              {/* Interactive Work nodes */}
               {workNodes.map((n, i) => {
                 const isAct = activeWorkTitle === n.work.title;
+                const toggleNode = () => setActiveWorkTitle(isAct ? null : n.work.title);
                 return (
                   <g
                     key={`wn-${i}`}
-                    onClick={() => setActiveWorkTitle(isAct ? null : n.work.title)}
-                    className="cursor-pointer"
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isAct}
+                    aria-label={n.work.title}
+                    onClick={toggleNode}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        toggleNode();
+                      }
+                    }}
+                    className="cursor-pointer outline-none"
                   >
                     <circle
                       cx={n.x}
                       cy={n.y}
                       r={isAct ? 10 : 7.5}
-                      fill={isAct ? '#38bdf8' : '#0f172a'}
-                      stroke={isAct ? '#e0f2fe' : '#38bdf8'}
+                      fill={isAct ? '#38bdf8' : '#141923'}
+                      stroke={isAct ? '#f1f5f9' : '#38bdf8'}
                       strokeWidth="2"
                     />
                     <text
                       x={n.x}
                       y={n.y > cy ? n.y + 19 : n.y - 13}
                       textAnchor="middle"
-                      fill={isAct ? '#ffffff' : '#cbd5e1'}
+                      fill={isAct ? '#f1f5f9' : '#cbd5e1'}
                       fontSize="10.5"
                       fontWeight={isAct ? '700' : '500'}
                     >
@@ -284,27 +369,29 @@ export const CinematicKnowledgeGraph: React.FC<Props> = ({ creators = DEFAULT_CR
 
               {/* Center Creator Node */}
               <g>
-                <circle cx={cx} cy={cy} r="34" fill="#1e1b4b" stroke="#818cf8" strokeWidth="2.5" />
-                <text x={cx} y={cy + 3} textAnchor="middle" fill="#ffffff" fontSize="9.5" fontWeight="800">
-                  {(() => {
-                    const base = selectedCreator.name.split('(')[0].trim();
-                    const parts = base.split(/\s+/);
-                    const lbl = base.length <= 12 ? base : parts.length >= 2 ? parts[parts.length - 1] : base.slice(0, 11) + '…';
-                    return lbl;
-                  })()}
+                <circle cx={cx} cy={cy} r="34" fill="#141923" stroke="#38bdf8" strokeWidth="2" />
+                <text
+                  x={cx}
+                  y={cy + 3.5}
+                  textAnchor="middle"
+                  fill="#f1f5f9"
+                  fontSize="10"
+                  fontWeight="700"
+                >
+                  {centerLabel}
                 </text>
               </g>
             </svg>
           </div>
 
-          {/* Connected Masterpieces with REAL Local Metadata */}
+          {/* Connected Local Works */}
           <div className="space-y-3">
-            <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-              <Film className="w-4 h-4 text-sky-400" />
-              本地典藏作品清单 ({worksList.length})
-            </h4>
+            <h3 className="text-xs font-semibold text-ink-secondary flex items-center gap-1.5">
+              <Film className="w-4 h-4 text-accent" aria-hidden="true" />
+              <span>本地典藏作品清单 ({worksList.length})</span>
+            </h3>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {worksList.map((work, idx) => {
                 const isAct = activeWorkTitle === work.title;
                 const specs = [
@@ -315,33 +402,45 @@ export const CinematicKnowledgeGraph: React.FC<Props> = ({ creators = DEFAULT_CR
                 ]
                   .filter(Boolean)
                   .join(' · ');
+
                 return (
-                  <div
+                  <button
                     key={`${work.title}-${idx}`}
+                    type="button"
+                    aria-pressed={isAct}
                     onClick={() => setActiveWorkTitle(isAct ? null : work.title)}
-                    className={`p-3.5 rounded-xl border transition-colors flex items-center gap-3 cursor-pointer ${
+                    className={`w-full text-left p-3 rounded-xl border transition-colors duration-150 ease-studio flex items-center gap-3 ${
                       isAct
-                        ? 'bg-sky-950/30 border-sky-400'
-                        : 'bg-slate-950/70 border-slate-800/80 hover:border-indigo-500/40'
+                        ? 'bg-accent-tint border-accent-border'
+                        : 'bg-inset border-border-subtle hover:bg-elevated hover:border-border-default'
                     }`}
                   >
-                    <div className="w-8 h-8 rounded-lg bg-indigo-500/20 flex items-center justify-center font-bold text-indigo-400 text-xs shrink-0">
+                    <div
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center font-mono font-semibold text-xs shrink-0 tabular-nums border ${
+                        isAct
+                          ? 'bg-accent text-accent-ink border-transparent'
+                          : 'bg-elevated text-accent border-border-subtle'
+                      }`}
+                    >
                       #{idx + 1}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-bold text-white truncate">{work.title}</div>
-                      <div className="text-[10px] text-slate-400 truncate">
-                        {specs || (work.kind === 'series' ? '本地剧集/番剧' : '本地影视典藏')}
+                      <div className="text-xs font-semibold text-ink-primary truncate">
+                        {work.title}
+                      </div>
+                      <div className="text-[11px] text-ink-muted truncate mt-0.5 tabular-nums">
+                        {specs || (work.kind === 'series' ? '本地剧集 / 番剧' : '本地影视典藏')}
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
           </div>
-        </div>
+        </Panel>
       </div>
     </div>
   );
 };
+
 export default CinematicKnowledgeGraph;

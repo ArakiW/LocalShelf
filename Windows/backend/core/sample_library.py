@@ -41,7 +41,7 @@ def get_sample_library():
             {
                 "assetId": "photo_grey_heron",
                 "title": "Grey Heron at Sunrise",
-                "filename": "photo_grey_heron.jpg",
+                "filename": "ICE_0742.jpg",
                 "camera": "Sony ILCE-7RM5 (A7R V)",
                 "lens": "FE 70-200mm F2.8 GM OSS II",
                 "iso": 200,
@@ -52,12 +52,12 @@ def get_sample_library():
                 "species": "Ardea cinerea",
                 "speciesZH": "苍鹭",
                 "confidence": 0.998,
-                "url": "App/Resources/photo_grey_heron.jpg"
+                "url": ""
             },
             {
                 "assetId": "photo_kingfisher",
                 "title": "Common Kingfisher Diving",
-                "filename": "DSC09576.ARW",
+                "filename": "ICE_9576.jpg",
                 "camera": "Sony ILCE-7RM5 (A7R V)",
                 "lens": "FE 200-600mm F5.6-6.3 G OSS",
                 "iso": 800,
@@ -68,7 +68,7 @@ def get_sample_library():
                 "species": "Alcedo atthis",
                 "speciesZH": "普通翠鸟",
                 "confidence": 0.942,
-                "url": "App/Resources/photo_grey_heron.jpg"
+                "url": ""
             }
         ],
         "anime": [
@@ -222,11 +222,11 @@ def get_sample_library():
             {"name": "Reykjavik (雷克雅未克)", "country": "Iceland", "flag": "🇮🇸", "lat": 64.1466, "lng": -21.9426, "photoCount": 62, "highlight": "Aurora Borealis & Glacial Waterfalls"}
         ],
         "transcodePresets": [
-            {"id": "p_4k_1080p_hevc", "name": "4K HDR -> 1080p SDR (HEVC / NVENC / QSV)", "codec": "H.265 / HEVC", "bitrate": "8 Mbps", "savings": "75% Space Reduction", "accel": "DirectML / Intel QSV / NVENC"},
             {"id": "p_remux_mp4", "name": "Direct Stream Remux (MKV -> MP4)", "codec": "Pass-Through Copy", "bitrate": "Original Bitrate", "savings": "Instantaneous (0% Loss)", "accel": "I/O Zero Copy"},
+            {"id": "p_1080p_hevc", "name": "4K HDR -> 1080p SDR (HEVC / NVENC / QSV)", "codec": "H.265 / HEVC", "bitrate": "8 Mbps", "savings": "75% Space Reduction", "accel": "DirectML / Intel QSV / NVENC"},
             {"id": "p_mobile_h264", "name": "Mobile & iPad Optimization (H.264 High@L4.1)", "codec": "H.264 / AVC", "bitrate": "4.5 Mbps", "savings": "Universal Playback", "accel": "DirectX 12 GPU"},
             {"id": "p_audio_flac", "name": "Extract Audiophile Audio Track (Lossless FLAC)", "codec": "FLAC 24-bit", "bitrate": "Lossless", "savings": "Audio Only Extractor", "accel": "CPU Multi-Thread"},
-            {"id": "p_av1_efficient", "name": "AV1 Ultra-Dense Efficiency Archive", "codec": "AV1 (AOM / SVT-AV1)", "bitrate": "3.5 Mbps", "savings": "85% Space Reduction", "accel": "Next-Gen Hardware Encoder"}
+            {"id": "p_av1_archive", "name": "AV1 Ultra-Dense Efficiency Archive", "codec": "AV1 (AOM / SVT-AV1)", "bitrate": "3.5 Mbps", "savings": "85% Space Reduction", "accel": "Next-Gen Hardware Encoder"}
         ],
         "networkServers": [
             {"id": "srv_nas_smb", "type": "SMB / Windows Share", "name": "Main Media NAS (Synology DS923+)", "url": "\\\\192.168.1.100\\MediaLibrary", "status": "ONLINE", "readOnly": True, "assets": 8420},

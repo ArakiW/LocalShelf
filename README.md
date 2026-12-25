@@ -27,24 +27,35 @@
 | **真实旅行与观鸟足迹地图** | ✅ 基于 Leaflet 的真实交互式地图，支持 **Google 卫星/道路/地形、百度地图（`EPSG:BD09MC` 椭球墨卡托 + BD-09）、高德地图（GCJ-02）、CartoDB Dark** 一键切换与自动中国坐标纠偏；**100% 离线中文逆地理编码**（~180 个中国城市 + 39 处东亚观鸟湿地/自然保护区 + 75 个国际旅行枢纽）；旅行护照统计（已点亮 X 国 Y 城）、时间线轨迹连线、**GPX 1.1 / Google Earth KML 轨迹导出** |
 | **电影原盘 & 动漫追番工坊** | ✅ 智能区分电影原盘与相机素材（`DSC*` / `DJI_*`）、同片多版本剪辑分组、Kodi `.nfo` 解析、`ffmpeg` 视频关键帧封面与 `ffprobe` 实时流规格探测；**MKV/MP4 内封软字幕实时转 WebVTT 网页播放**及**一键抽取入库 FTS5 全局台词检索**；联动 `mpv` / `VLC` / `PotPlayer` / `MPC-HC` 精确时间点外置起播 |
 | **台词原声金句 & 影视知识图谱** | ✅ 基于 SQLite FTS5 中英双语全文检索引擎，检索全库外挂及内封字幕台词、一键导出 **1080×1350 金句海报 PNG**；交互式 SVG 导演/制作公司与本地全库影片关系拓扑图谱 |
-| **黑胶母带与无损音乐工坊** | ✅ 支持 FLAC / ALAC / WAV / OPUS / MP3 专辑解析与封面提取、Web Audio API 实时频谱可视化，以及**跨工坊常驻底部迷你播放器** |
-| **FFmpeg 硬件转码 & 私有云节点** | ✅ 自动探测 **NVIDIA NVENC / Intel QSV / AMD AMF** 硬件编码，实时进度/FPS/ETA，严格禁止向源媒体目录输出；支持 **Immich / SMB / WebDAV / 飞牛 NAS** 节点延迟与连通性检测 |
-| **硬盘仓、视觉相似择优与在线备份恢复** | ✅ **目录时间戳增量快扫**（大库日常刷新秒级跳过未变目录）；SHA-256 精确重复文件只读体检；**64 位感知 dHash 视觉相似照片聚合 + 拉普拉斯锐度自动评选「🏆 最清晰原片」**；**SQLite 在线热备份 ZIP 与完整性校验热恢复**（恢复前自动创建应急回滚快照） |
+| **黑胶母带与无损音乐工坊** | ✅ 支持 FLAC / ALAC / WAV / OPUS / MP3 专辑解析与封面提取、HiDPI Canvas 零重绘 Web Audio API 实时频谱可视化，以及**基于 ref 订阅、零主壳重渲染的跨工坊底部迷你播放器** |
+| **FFmpeg 硬件转码 & 私有云节点** | ✅ 自动探测 **NVIDIA NVENC / Intel QSV / AMD AMF** 硬件编码，实时进度/FPS/ETA，严格禁止向源媒体目录及软链接/目录联接目标输出；支持 **Immich / SMB / WebDAV（含 Basic Auth）/ 飞牛 NAS** 节点延迟与连通性检测 |
+| **硬盘仓、视觉相似择优与在线备份恢复** | ✅ **目录时间戳增量快扫**（大库日常刷新秒级跳过未变目录，自动识别剧集/专辑目录变更）；SHA-256 精确重复文件只读体检；**64 位感知 dHash 视觉相似照片聚合 + 拉普拉斯锐度自动评选最清晰原片**；**SQLite 在线热备份 ZIP 与完整性校验热恢复**（恢复前自动创建应急回滚快照，内置压缩包大小上限保护） |
 
 ---
 
-## 7 万+ 照片级大库实测性能
+## 架构与安全亮点（v1.4.x 模块化重构）
 
-以下为大型本地媒体库（**70,000+ 张照片、约 4,000 部视频、约 100 部剧集、约 500 张无损专辑、近万张带 GPS 坐标照片**）在 Windows 11 + DirectML 环境下的实测基准：
+- **后端模块化分层**：
+  - `Windows/backend/core/db/`：将原单体 SQLite 目录层拆分为 `schema`、`library_repo`、`bird_repo`、`curation_repo`、`media_ops_repo`、`backup_health_repo` 六个高内聚仓储模块（保留 `core/database.py` 兼容门面），引入版本化热缓存、单事务批量整理、原子锁保护与 `PRAGMA wal_checkpoint(TRUNCATE)` 优雅关闭。
+  - `Windows/backend/api/`：将 HTTP 引擎拆分为 `state`、`http_utils`、`catalog_queries`、`geo_service`、`bird_service`、`media_system_service`、`router` 七个模块（保留 `server.py` 兼容入口与全部 56 个 REST 接口），新增 `Host`/`Origin` 防 DNS 重绑定校验、`realpath` ADR-001 路径隔离、外置打开媒体扩展名白名单与 `POST /api/system/shutdown` 优雅退出接口。
+  - **AI 引擎与 Electron 加固**：`bioclip2_onnx.py` 内置 `RLock` 推理锁与 DirectML `enable_mem_pattern=False` / `ORT_SEQUENTIAL` 保护；Electron 主进程启用 `sandbox: true`、`will-navigate` 防误拖放跳转、单实例锁、滚动日志 `backend.log` 与 `taskkill /T /F` 进程树清理。
+- **前端 Obsidian Darkroom 统一设计体系**：
+  - 抽取统一语义变量与 12 个共享 UI 基础组件（`src/components/ui/`）、集中类型与缓存 Hooks（`src/types/`、`src/hooks/`）、单一 `w-60` 侧边栏与 48px/28px 顶底栏壳层（`src/components/shell/`），并将鸟类、相册、地图、影院、音乐与存储等大型工坊拆分为高内聚子组件目录，全面消除 `window.confirm` 与重复网络请求。
+
+---
+
+## 大规模本地媒体库性能参考
+
+针对包含数万张 RAW/HEIC 照片、数千部高清视频与无损专辑的大型本地媒体库（Windows 11 + DirectML）：
 
 | 接口 / 场景 | 实测耗时 / 指标 |
 |---|---|
-| `GET /api/photos?page=1&pageSize=60`（70,000+ 张热态分页） | **~4.4 ms**（深页翻页 **~4.0 ms**） |
-| `GET /api/facets`（全库机身/镜头/城市/年份统计） | **~2.8 ms** |
-| `GET /api/photos/timeline`（跨 20 年按月统计） | **~2.1 ms** |
-| `GET /api/birds/batch/preview?minFocalLength=200` | **<50 ms**（自动锁定长焦打鸟照片，跳过约 90% 手机/广角照） |
-| Vite 生产构建（`React.lazy()` 11 工坊按需拆包） | 主入口 **263 kB（gzip 80 kB）**，0 个大包告警 |
-| 自动化端到端测试套件（`test_localshelf.py`） | **12 / 12 通过**（17/17 鸟类回归 100% 准确，0% 非鸟误报） |
+| `GET /api/photos?page=1&pageSize=60`（大库热态分页） | **~4 ms**（零拷贝缓存 + 单页按需装配） |
+| `GET /api/facets`（全库机身/镜头/城市/年份统计） | **~3 ms**（版本化热缓存） |
+| `GET /api/photos/timeline`（跨多年按月统计） | **~2 ms** |
+| `GET /api/birds/batch/preview?minFocalLength=200` | **<50 ms**（自动锁定长焦观鸟照片，跳过非长焦广角照） |
+| Vite 生产构建（`React.lazy()` 11 工坊按需拆包） | 主入口 **~260 kB 级**，0 个大包告警 |
+| 双层自动化测试套件（`test_unit_core.py` + `test_localshelf.py`） | **21 项零 ONNX 单元/安全回归（<2s，已接入 CI）+ 12 项完整端到端测试** |
 
 ---
 
@@ -88,8 +99,12 @@ npx electron .
 ```
 
 ### 3. 运行自动化测试套件
-测试套件自动使用隔离的临时目录（`LOCALSHELF_CATALOG_DIR`），绝不触碰用户真实的 `%LOCALAPPDATA%\LocalShelfCatalog` 数据库：
+所有测试套件均自动隔离运行于临时目录（`LOCALSHELF_CATALOG_DIR`），绝不触碰用户真实的 `%LOCALAPPDATA%\LocalShelfCatalog` 数据库：
 ```powershell
+# 快速零 ONNX 单元与安全回归套件（21 项，<2 秒，无需大模型，已接入 GitHub Actions CI）
+python Windows\backend\tests\test_unit_core.py
+
+# 完整端到端套件（12 项，含 BioCLIP 2 实测推理、FFmpeg 转码、备份恢复与内封字幕检索）
 python Windows\backend\tests\test_localshelf.py
 ```
 
@@ -132,14 +147,20 @@ LocalShelf/
     ├── ARCHITECTURE.md                    # 系统架构与子系统设计说明
     ├── API_REFERENCE.md                   # 完整本地 REST API 文档 (v1.4.0)
     ├── DEPLOYMENT_GUIDE.md                # 打包与硬件配置指南
-    ├── electron/                          # Electron 33 桌面主进程与安全 IPC
-    ├── frontend/                          # React 19 + TypeScript + Tailwind 11 大工坊
+    ├── electron/                          # Electron 33 桌面主进程（sandbox:true、单实例锁、优雅关闭）
+    ├── frontend/                          # React 19 + TypeScript + Obsidian Darkroom 设计体系
+    │   └── src/
+    │       ├── types/ & hooks/            # 共享领域类型与版本化缓存 Hooks
+    │       ├── components/ui/ & shell/    # 12 个共享 UI 基础组件与统一壳层导航
+    │       └── components/{birds,photobook,map,cinema,music,drives}/ # 模块化子工坊组件
     └── backend/
-        ├── server.py                      # 零外部网络框架依赖的本地 HTTP 引擎
+        ├── server.py                      # 兼容门面与 CLI 启动入口
+        ├── api/                           # 模块化 HTTP 路由、查询、地理、观鸟与系统服务层
         ├── cli.py                         # 命令行观鸟识别工具
-        ├── core/                          # SQLite FTS5、离线逆地理、增量扫描、dHash、FFmpeg 转码
+        ├── core/                          # 增量扫描、离线逆地理、dHash、FFmpeg 转码与 core/db/ 仓储层
+        ├── fixtures/                      # 单一来源的端到端回归测试样本（无前端冗余副本）
         ├── models/                        # BioCLIP 2+++ ONNX 引擎与东亚 325 种鸟类分类库
-        └── tests/                         # 12 项端到端自动化测试套件
+        └── tests/                         # 21 项零 ONNX 单元测试 + 12 项端到端测试套件
 ```
 
 ---

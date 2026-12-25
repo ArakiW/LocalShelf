@@ -2,7 +2,7 @@
 """
 Windows/backend/models/bioclip2_onnx.py
 
-BioCLIP 2++ Native ONNX Runtime Bird Recognition Engine for LocalShelf Windows (v1.3.0).
+BioCLIP 2++ Native ONNX Runtime Bird Recognition Engine for LocalShelf Windows (v1.4.0).
 Features:
   * DirectML (DirectX 12 GPU), CUDA, and CPU execution providers.
   * Complete 325-species East Asian avian taxonomy with Chinese/English/Latin names,
@@ -25,6 +25,7 @@ import sys
 import json
 import math
 import platform
+import threading
 from typing import Dict, List, Optional, Tuple, Union
 
 # Guard against Windows WMI (Winmgmt) deadlocks in Python 3.13+ platform.uname()
@@ -263,9 +264,14 @@ class BioCLIP2ONNXClassifier:
             p for p in ("DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider")
             if p in available_providers
         ] or available_providers
+        use_dml = "DmlExecutionProvider" in selected_providers
 
+        self._infer_lock = threading.RLock()
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if use_dml:
+            sess_opts.enable_mem_pattern = False
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.session = ort.InferenceSession(onnx_model_path, sess_options=sess_opts, providers=selected_providers)
         self.active_provider = self.session.get_providers()[0]
 
@@ -300,6 +306,9 @@ class BioCLIP2ONNXClassifier:
             try:
                 det_opts = ort.SessionOptions()
                 det_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                if use_dml:
+                    det_opts.enable_mem_pattern = False
+                    det_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 self.detector_session = ort.InferenceSession(DETECTOR_ONNX_PATH, sess_options=det_opts, providers=selected_providers)
                 inp = self.detector_session.get_inputs()[0]
                 self.detector_input_name = inp.name
@@ -336,7 +345,8 @@ class BioCLIP2ONNXClassifier:
         arr = np.asarray(canvas, dtype=np.float32) / 255.0
         inp = np.expand_dims(np.transpose(arr, (2, 0, 1)), axis=0)
 
-        out = self.detector_session.run(None, {self.detector_input_name: inp})[0]
+        with self._infer_lock:
+            out = self.detector_session.run(None, {self.detector_input_name: inp})[0]
         pred = np.squeeze(out, axis=0)
         if pred.ndim != 2:
             return []
@@ -417,9 +427,10 @@ class BioCLIP2ONNXClassifier:
             blended /= max(float(np.linalg.norm(blended)), 1e-12)
             adapted[idx] = blended
             boosted.add(sci)
-        self.candidate_embeddings = adapted
-        self.personal_prototype_species = boosted
-        self.personal_prototype_count = len(boosted)
+        with self._infer_lock:
+            self.candidate_embeddings = adapted
+            self.personal_prototype_species = boosted
+            self.personal_prototype_count = len(boosted)
 
     def _meta(self, scientific_name: str) -> Dict:
         return self.taxonomy_by_sci.get(scientific_name) or get_taxon_info(scientific_name)
@@ -552,13 +563,25 @@ class BioCLIP2ONNXClassifier:
         return (x0, y0, x1, y1)
 
     def encode_image(self, img_tensor: np.ndarray) -> np.ndarray:
-        outputs = self.session.run(["embedding"], {"image": np.ascontiguousarray(img_tensor, dtype=np.float32)})
+        arr = np.ascontiguousarray(img_tensor, dtype=np.float32)
+        with self._infer_lock:
+            outputs = self.session.run(["embedding"], {"image": arr})
         emb = outputs[0]
         norm = np.linalg.norm(emb, axis=-1, keepdims=True)
         return emb / np.maximum(norm, 1e-12)
 
+    @staticmethod
+    def _fuse_embeddings(embs: np.ndarray, peaks: np.ndarray, sharp_scale: float = 25.0) -> np.ndarray:
+        """Peak-cosine softmax fusion of multi-view L2 embeddings -> normalized (1, D) vector."""
+        weights = np.exp((peaks - peaks.max()) * sharp_scale)
+        weights /= weights.sum()
+        fused = (embs * weights[:, None]).sum(axis=0, keepdims=True)
+        fused /= np.maximum(np.linalg.norm(fused, axis=-1, keepdims=True), 1e-12)
+        return fused
+
     def _active_matrix(self, use_personal_prototypes: bool = True) -> np.ndarray:
-        return self.candidate_embeddings if use_personal_prototypes else self.base_candidate_embeddings
+        with self._infer_lock:
+            return self.candidate_embeddings if use_personal_prototypes else self.base_candidate_embeddings
 
     # ------------------------------------------------------------------
     # Result Builder
@@ -803,10 +826,7 @@ class BioCLIP2ONNXClassifier:
             embs = self.encode_image(batch)
             sims_each = embs @ cand_mat.T
             peaks = sims_each.max(axis=1)
-            weights = np.exp((peaks - peaks.max()) * 25.0)
-            weights /= weights.sum()
-            fused = (embs * weights[:, None]).sum(axis=0, keepdims=True)
-            fused /= np.maximum(np.linalg.norm(fused, axis=-1, keepdims=True), 1e-12)
+            fused = self._fuse_embeddings(embs, peaks, sharp_scale=25.0)
             sims = (fused @ cand_mat.T)[0]
             return self._build_result(
                 sims=sims, peak_cosine=float(peaks.max()),
@@ -853,10 +873,7 @@ class BioCLIP2ONNXClassifier:
             embs = self.encode_image(batch)
             sims_each = embs @ cand_mat.T
             peaks = sims_each.max(axis=1)
-            weights = np.exp((peaks - peaks.max()) * 25.0)
-            weights /= weights.sum()
-            fused = (embs * weights[:, None]).sum(axis=0, keepdims=True)
-            fused /= np.maximum(np.linalg.norm(fused, axis=-1, keepdims=True), 1e-12)
+            fused = self._fuse_embeddings(embs, peaks, sharp_scale=25.0)
             sims = (fused @ cand_mat.T)[0]
             best_i = int(np.argmax(peaks))
             win_box = cc_box if best_i == 0 else (0.0, 0.0, 1.0, 1.0)
@@ -896,6 +913,7 @@ class BioCLIP2ONNXClassifier:
                 clean_dets = []
                 fused_vecs = []
                 fused_peaks = []
+                fused_boxes = []
                 for di, btuple, dconf in det_meta:
                     pair_e = d_embs[2 * di : 2 * di + 2]
                     pair_p = d_sims[2 * di : 2 * di + 2].max(axis=1)
@@ -931,11 +949,12 @@ class BioCLIP2ONNXClassifier:
                     })
                     fused_vecs.append(fe)
                     fused_peaks.append(pk)
+                    fused_boxes.append(btuple)
                 if clean_dets:
                     order_d = sorted(range(len(clean_dets)), key=lambda i: -fused_peaks[i])
                     clean_dets = [clean_dets[i] for i in order_d]
                     best_i0 = order_d[0]
-                    best_b0 = det_meta[best_i0][1]
+                    best_b0 = fused_boxes[best_i0]
                     sims_best = fused_vecs[best_i0] @ cand_mat.T
                     return self._build_result(
                         sims=sims_best, peak_cosine=float(max(fused_peaks)),
@@ -1079,20 +1098,21 @@ class BioCLIP2ONNXClassifier:
                             extra_embs_list.append(r_embs[r_i : r_i + 1])
                             extra_peaks_list.append(np.array([r_pk], dtype=np.float32))
 
+            # Re-sort kept detections by updated peakCosine after Stage-2 refinement (BUG-04)
+            kept.sort(key=lambda d: -d["peakCosine"])
+
             # Flip-augment the single strongest view for maximum top-1 fidelity
             best_i = int(np.argmax(peaks))
-            best_box = kept[0]["box_tuple"] if kept and kept[0].get("refined") else boxes[best_i]
-            best_label = f"{kept[0]['label']}_refined" if kept and kept[0].get("refined") else labels[best_i]
-            f_view = self._crop_normalized(img, best_box) if (kept and kept[0].get("refined")) else views[best_i]
+            use_refined_best = bool(kept and kept[0].get("refined") and kept[0]["peakCosine"] >= float(peaks[best_i]))
+            best_box = kept[0]["box_tuple"] if use_refined_best else boxes[best_i]
+            best_label = f"{kept[0]['label']}_refined" if use_refined_best else labels[best_i]
+            f_view = self._crop_normalized(img, best_box) if use_refined_best else views[best_i]
             f_emb = self.encode_image(np.expand_dims(self._image_to_chw(ImageOps.mirror(f_view)), axis=0))
             f_sim = f_emb @ cand_mat.T
             all_embs = np.concatenate([embs, f_emb] + extra_embs_list, axis=0)
             all_peaks = np.concatenate([peaks, f_sim.max(axis=1)] + extra_peaks_list, axis=0)
 
-            weights = np.exp((all_peaks - all_peaks.max()) * 40.0)
-            weights /= weights.sum()
-            fused = (all_embs * weights[:, None]).sum(axis=0, keepdims=True)
-            fused /= np.maximum(np.linalg.norm(fused, axis=-1, keepdims=True), 1e-12)
+            fused = self._fuse_embeddings(all_embs, all_peaks, sharp_scale=40.0)
             sims = (fused @ cand_mat.T)[0]
 
             clean_dets = [
@@ -1132,10 +1152,7 @@ class BioCLIP2ONNXClassifier:
         peaks = sims_each.max(axis=1)
 
         primary_peak = float(peaks.max())
-        p_weights = np.exp((peaks - primary_peak) * 35.0)
-        p_weights /= p_weights.sum()
-        p_fused = (embs * p_weights[:, None]).sum(axis=0, keepdims=True)
-        p_fused /= np.maximum(np.linalg.norm(p_fused, axis=-1, keepdims=True), 1e-12)
+        p_fused = self._fuse_embeddings(embs, peaks, sharp_scale=35.0)
         p_sims = (p_fused @ cand_mat.T)[0]
         p_logits = self.temperature * p_sims
         p_probs = np.exp(p_logits - np.max(p_logits))
@@ -1171,10 +1188,7 @@ class BioCLIP2ONNXClassifier:
             else:
                 used_tiles = False
 
-        weights = np.exp((peaks - peaks.max()) * 35.0)
-        weights /= weights.sum()
-        fused = (embs * weights[:, None]).sum(axis=0, keepdims=True)
-        fused /= np.maximum(np.linalg.norm(fused, axis=-1, keepdims=True), 1e-12)
+        fused = self._fuse_embeddings(embs, peaks, sharp_scale=35.0)
         sims = (fused @ cand_mat.T)[0]
 
         best_idx = int(np.argmax(peaks))
@@ -1203,6 +1217,7 @@ class BioCLIP2ONNXClassifier:
         images: List[Image.Image],
         use_personal_prototypes: bool = True,
         top_k: int = 8,
+        return_embedding: bool = True,
     ) -> Dict:
         """
         Fuses up to 8 frames from a rapid shutter burst in a single GPU batch,
@@ -1235,10 +1250,7 @@ class BioCLIP2ONNXClassifier:
             pe = embs[2 * i : 2 * i + 2]
             ps = sims_all[2 * i : 2 * i + 2]
             pks = ps.max(axis=1)
-            w = np.exp((pks - pks.max()) * 25.0)
-            w /= w.sum()
-            fe = (pe * w[:, None]).sum(axis=0)
-            fe /= max(float(np.linalg.norm(fe)), 1e-12)
+            fe = self._fuse_embeddings(pe, pks, sharp_scale=25.0)[0]
             fsim = fe @ cand_mat.T
             lgt = self.temperature * fsim
             pr = np.exp(lgt - np.max(lgt))
@@ -1285,7 +1297,7 @@ class BioCLIP2ONNXClassifier:
             detected_box=(0.0, 0.0, 1.0, 1.0),
             detected_label=f"burst_{len(rgb_imgs)}f",
             sharpness=sharp_scores[best_keeper_idx],
-            embedding_vec=fused[0],
+            embedding_vec=fused[0] if return_embedding else None,
             personal_boosted=p_active,
         )
         res["burstFrames"] = frame_reports
@@ -1331,10 +1343,7 @@ class BioCLIP2ONNXClassifier:
             pair_embs = embs[2 * i : 2 * i + 2]
             pair_sims = sims_all[2 * i : 2 * i + 2]
             peaks = pair_sims.max(axis=1)
-            weights = np.exp((peaks - peaks.max()) * 25.0)
-            weights /= weights.sum()
-            fused = (pair_embs * weights[:, None]).sum(axis=0, keepdims=True)
-            fused /= np.maximum(np.linalg.norm(fused, axis=-1, keepdims=True), 1e-12)
+            fused = self._fuse_embeddings(pair_embs, peaks, sharp_scale=25.0)
             sims = (fused @ cand_mat.T)[0]
             best_v = int(np.argmax(peaks))
             results.append(

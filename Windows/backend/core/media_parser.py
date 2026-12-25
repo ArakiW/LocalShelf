@@ -10,10 +10,15 @@ Parses:
 4. TV / anime episode naming (S01E02, 1x02, 第03话, [Group] Show - 03).
 """
 
+import logging
 import os
 import re
 import xml.etree.ElementTree as ET
 from typing import List, Dict, Optional
+
+logger = logging.getLogger(__name__)
+MAX_TEXT_READ_BYTES = 25 * 1024 * 1024
+_DTD_ENTITY_RE = re.compile(r"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
 
 class MediaParser:
     EDITION_PATTERNS = [
@@ -120,8 +125,8 @@ class MediaParser:
             return result
         try:
             raw = self.read_text(nfo_path)
-            # ADR-003: refuse documents that declare a DTD/entities instead of trying to resolve them
-            if "<!DOCTYPE" in raw or "<!ENTITY" in raw:
+            # ADR-003: refuse documents that declare a DTD/entities (case-insensitive)
+            if _DTD_ENTITY_RE.search(raw):
                 return result
             # Some scrapers append a URL line after the XML document
             end = raw.rfind(">")
@@ -169,8 +174,8 @@ class MediaParser:
                 (a.findtext("name") or "").strip() for a in root.findall("actor") if (a.findtext("name") or "").strip()
             ][:8]
 
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to parse Kodi NFO %s: %s", nfo_path, exc)
         return result
 
     def parse_srt_subtitles(self, srt_path: str) -> List[Dict]:
@@ -206,8 +211,8 @@ class MediaParser:
                         "timestampDisplay": f"{h:02d}:{m:02d}:{s:02d}",
                         "text": clean_text
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to parse SRT %s: %s", srt_path, exc)
         return cues
 
     def parse_ass_subtitles(self, ass_path: str) -> List[Dict]:
@@ -250,8 +255,8 @@ class MediaParser:
                     "timestampDisplay": f"{h:02d}:{m:02d}:{s:02d}",
                     "text": text,
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to parse ASS %s: %s", ass_path, exc)
         cues.sort(key=lambda c: c["timestampSeconds"])
         # Karaoke/typesetting tracks often repeat the same line many times
         deduped = []
@@ -278,10 +283,10 @@ class MediaParser:
         return []
 
     @staticmethod
-    def read_text(path: str) -> str:
-        """Reads subtitle/NFO text, trying the encodings common in CJK subtitle releases."""
+    def read_text(path: str, max_bytes: int = MAX_TEXT_READ_BYTES) -> str:
+        """Reads subtitle/NFO text (capped at max_bytes), trying CJK encodings cleanly."""
         with open(path, "rb") as f:
-            raw = f.read()
+            raw = f.read(max_bytes)
         if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
             return raw.decode("utf-16", errors="ignore")
         for enc in ("utf-8-sig", "gb18030", "big5", "shift_jis"):

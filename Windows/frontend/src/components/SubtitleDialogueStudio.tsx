@@ -1,35 +1,40 @@
-import React, { useEffect, useState } from 'react';
-import { Quote, Search, Clock, Film, Copy, Check, Sparkles, Play, Download, Loader2 } from 'lucide-react';
-import { apiGet, apiSend, apiUrl, buildQuery } from '../api';
-
-interface DialogueQuote {
-  id: string;
-  film: string;
-  year: number | null;
-  timestamp: string;
-  timestampSeconds?: number;
-  speaker: string;
-  textEn: string;
-  textZh: string;
-  badge: string;
-  poster: string | null;
-  assetId?: string;
-  resourceId?: string;
-}
-
-const QuotePoster: React.FC<{ src: string | null; alt: string; className: string }> = ({ src, alt, className }) =>
-  src ? (
-    <img src={apiUrl(src)} alt={alt} loading="lazy" className={className} />
-  ) : (
-    <div className={`${className} bg-gradient-to-br from-sky-950 to-slate-950 flex items-center justify-center`}>
-      <Film className="w-8 h-8 text-slate-700" />
-    </div>
-  );
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  Clock,
+  Copy,
+  Download,
+  Film,
+  Play,
+  Quote,
+  RotateCcw,
+  Sparkles,
+} from 'lucide-react';
+import {
+  apiGet,
+  apiUrl,
+  buildQuery,
+  corsThumbUrl,
+  isAbortError,
+  openExternalMedia,
+  parseTimestampSeconds,
+} from '../api';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Modal,
+  SearchInput,
+  StudioHeader,
+  useToast,
+} from './ui';
+import type { DialogueQuote, SearchHit } from '../types';
 
 interface Props {
   quotes?: DialogueQuote[];
 }
 
+// 100% offline sample quotes (no external Unsplash image dependencies)
 const DEFAULT_QUOTES: DialogueQuote[] = [
   {
     id: 'quote_interstellar_gentle',
@@ -38,10 +43,11 @@ const DEFAULT_QUOTES: DialogueQuote[] = [
     timestamp: '00:43:21',
     timestampSeconds: 2601,
     speaker: 'Professor Brand (Michael Caine)',
-    textEn: 'Do not go gentle into that good night; Old age should burn and rave at close of day; Rage, rage against the dying of the light.',
+    textEn:
+      'Do not go gentle into that good night; Old age should burn and rave at close of day; Rage, rage against the dying of the light.',
     textZh: '不要温和地走进那个良夜，白昼将尽，暮年仍应燃烧咆哮；怒斥，怒斥光明的消逝。',
-    badge: 'Verbatim Quote (逐字经典台词)',
-    poster: 'https://images.unsplash.com/photo-1506703719100-a0f3a48c0f86?w=600&auto=format&fit=crop&q=80',
+    badge: '逐字经典台词',
+    poster: null,
   },
   {
     id: 'quote_blade_runner_tears',
@@ -52,8 +58,8 @@ const DEFAULT_QUOTES: DialogueQuote[] = [
     speaker: 'Rick Deckard (Harrison Ford)',
     textEn: "I know what's real... All those moments will be lost in time, like tears in rain.",
     textZh: '我深知什么是真实……所有这些瞬间都将消逝于时光之中，一如雨中的泪水。',
-    badge: 'Cross-Cue Dialogue (跨字幕行经典)',
-    poster: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=600&auto=format&fit=crop&q=80',
+    badge: '跨字幕行经典',
+    poster: null,
   },
   {
     id: 'quote_bleach_zanpakuto',
@@ -64,10 +70,33 @@ const DEFAULT_QUOTES: DialogueQuote[] = [
     speaker: '黑崎一护 (Ichigo Kurosaki)',
     textEn: "If I don't wield the sword, I can't protect you. If I keep wielding the sword, I can't embrace you.",
     textZh: '如果我手中没有剑，我就无法保护你；如果我一直握着剑，我就无法抱紧你。',
-    badge: 'Anime Monologue (动漫灵魂独白)',
-    poster: 'https://images.unsplash.com/photo-1578632767115-351597cf2477?w=600&auto=format&fit=crop&q=80',
+    badge: '动漫灵魂独白',
+    poster: null,
   },
 ];
+
+const QuotePoster: React.FC<{
+  src: string | null;
+  alt: string;
+  className: string;
+  filmTitle?: string;
+}> = ({ src, alt, className, filmTitle }) =>
+  src ? (
+    <img src={apiUrl(src)} alt={alt} loading="lazy" className={className} />
+  ) : (
+    <div
+      className={`${className} bg-gradient-to-br from-elevated via-surface to-inset flex flex-col items-center justify-center gap-2 px-4 text-center relative`}
+    >
+      <div className="w-10 h-10 rounded-xl bg-accent-tint border border-accent-border flex items-center justify-center text-accent">
+        <Film className="w-5 h-5" aria-hidden="true" />
+      </div>
+      {filmTitle && (
+        <span className="text-[11px] font-mono uppercase tracking-widest text-ink-muted truncate max-w-full">
+          {filmTitle}
+        </span>
+      )}
+    </div>
+  );
 
 function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
   const lines: string[] = [];
@@ -86,14 +115,21 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number)
 }
 
 export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTES }) => {
+  const toast = useToast();
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [ftsQuotes, setFtsQuotes] = useState<DialogueQuote[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedQuote, setSelectedQuote] = useState<DialogueQuote | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  // Live full-library SQLite FTS5 subtitle search across ALL indexed SRT/ASS cues!
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  // Live full-library SQLite FTS5 subtitle search with AbortController cancellation
   useEffect(() => {
     const q = searchQuery.trim();
     if (!q) {
@@ -101,11 +137,17 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
       setSearching(false);
       return;
     }
+    const controller = new AbortController();
     setSearching(true);
-    const t = setTimeout(() => {
-      apiGet<any[]>(`/api/search${buildQuery({ q, kind: 'quote', limit: 90 })}`)
+
+    const timer = window.setTimeout(() => {
+      apiGet<SearchHit[]>(
+        `/api/search${buildQuery({ q, kind: 'quote', limit: 90 })}`,
+        controller.signal
+      )
         .then((hits) => {
-          if (hits && hits.length > 0) {
+          if (controller.signal.aborted) return;
+          if (Array.isArray(hits) && hits.length > 0) {
             setFtsQuotes(
               hits.map((h, i) => {
                 const body = String(h.snippet || '').trim();
@@ -113,13 +155,13 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
                 return {
                   id: `fts_${h.assetId}_${h.timestamp || i}_${i}`,
                   film: h.film || h.title || 'Unknown Film',
-                  year: h.year || null,
+                  year: h.year ?? null,
                   timestamp: h.timestamp || '00:00:00',
-                  timestampSeconds: h.timestampSeconds ?? 0,
-                  speaker: 'FTS5 Subtitle Match',
+                  timestampSeconds: h.timestampSeconds ?? parseTimestampSeconds(h.timestamp),
+                  speaker: 'FTS5 字幕检索命中',
                   textZh: hasCJK ? body : '',
                   textEn: hasCJK ? '' : body,
-                  badge: 'FTS5 全库字幕命中',
+                  badge: 'FTS5 字幕命中',
                   poster: h.poster || null,
                   assetId: h.assetId,
                   resourceId: h.resourceId,
@@ -130,10 +172,20 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
             setFtsQuotes([]);
           }
         })
-        .catch(() => setFtsQuotes(null))
-        .finally(() => setSearching(false));
+        .catch((err) => {
+          if (!isAbortError(err) && !controller.signal.aborted) {
+            setFtsQuotes(null);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearching(false);
+        });
     }, 180);
-    return () => clearTimeout(t);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [searchQuery]);
 
   const localFiltered = quotes.filter((q) => {
@@ -154,26 +206,33 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
         : localFiltered
       : localFiltered;
 
-  const handleCopy = (quote: DialogueQuote) => {
-    navigator.clipboard.writeText(
-      `${[quote.textZh && `「${quote.textZh}」`, quote.textEn && `"${quote.textEn}"`].filter(Boolean).join('\n')}\n— ${quote.film}${quote.year ? ` (${quote.year})` : ''} [${quote.timestamp}]`
-    );
-    setCopiedId(quote.id);
-    setTimeout(() => setCopiedId(null), 2000);
+  const handleCopy = async (quote: DialogueQuote) => {
+    const text = `${[quote.textZh && `「${quote.textZh}」`, quote.textEn && `"${quote.textEn}"`]
+      .filter(Boolean)
+      .join('\n')}\n— ${quote.film}${quote.year ? ` (${quote.year})` : ''} [${quote.timestamp}]`;
+
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(quote.id);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 2000);
+      toast.success('已复制台词到剪贴板');
+    } catch {
+      toast.error('剪贴板写入受限，请直接框选台词文本手动复制');
+    }
   };
 
   const playAtTimestamp = async (quote: DialogueQuote) => {
     if (!quote.resourceId) return;
     try {
-      const resp = await apiSend<any>('POST', '/api/system/open', {
+      const resp = await openExternalMedia({
         resourceId: quote.resourceId,
         player: 'default',
-        startSeconds: quote.timestampSeconds || 0,
+        startSeconds: parseTimestampSeconds(quote.timestamp, quote.timestampSeconds),
       });
-      setToast(`已调用 ${resp.player || '播放器'} 定位至 ${quote.film} [${quote.timestamp}]`);
-      setTimeout(() => setToast(null), 3000);
-    } catch (e: any) {
-      setToast(e.message);
+      toast.info(`已调用 ${resp.player || '系统播放器'} 定位至 ${quote.film} [${quote.timestamp}]`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '外置播放器启动失败');
     }
   };
 
@@ -184,18 +243,27 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Cinematic dark gradient backdrop
+    // Obsidian Darkroom vertical gradient backdrop
     const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
-    grad.addColorStop(0, '#0f172a');
-    grad.addColorStop(0.55, '#090d16');
-    grad.addColorStop(1, '#020617');
+    grad.addColorStop(0, '#141923');
+    grad.addColorStop(0.55, '#0f131b');
+    grad.addColorStop(1, '#0b0e14');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Optional film poster header
-    let y = 90;
+    // Subtle archival border frame
+    ctx.strokeStyle = 'rgba(148,163,184,0.18)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(40, 40, canvas.width - 80, canvas.height - 80, 24);
+    ctx.stroke();
+
+    // Optional film poster header (loaded via corsThumbUrl so canvas is NEVER tainted!)
+    let y = 92;
+    let drewPoster = false;
     if (quote.poster) {
-      await new Promise<void>((resolve) => {
+      const safePosterUrl = corsThumbUrl(quote.poster, 720);
+      drewPoster = await new Promise<boolean>((resolve) => {
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
@@ -204,26 +272,50 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
           const px = 80;
           ctx.save();
           ctx.beginPath();
-          ctx.roundRect(px, y, pw, ph, 28);
+          ctx.roundRect(px, y, pw, ph, 20);
           ctx.clip();
           const scale = Math.max(pw / img.naturalWidth, ph / img.naturalHeight);
           const dw = img.naturalWidth * scale;
           const dh = img.naturalHeight * scale;
           ctx.drawImage(img, px + (pw - dw) / 2, y + (ph - dh) / 2, dw, dh);
           ctx.restore();
-          ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+          ctx.strokeStyle = 'rgba(148,163,184,0.24)';
           ctx.lineWidth = 2;
           ctx.beginPath();
-          ctx.roundRect(px, y, pw, ph, 28);
+          ctx.roundRect(px, y, pw, ph, 20);
           ctx.stroke();
-          resolve();
+          resolve(true);
         };
-        img.onerror = () => resolve();
-        img.src = apiUrl(quote.poster);
+        img.onerror = () => resolve(false);
+        img.src = safePosterUrl;
       });
+    }
+
+    if (drewPoster) {
       y += 610;
     } else {
-      y += 220;
+      // Crisp offline darkroom typographic plate when no poster image exists
+      const px = 80;
+      const pw = 920;
+      const ph = 240;
+      ctx.fillStyle = '#0c1017';
+      ctx.beginPath();
+      ctx.roundRect(px, y, pw, ph, 20);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56,189,248,0.26)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = 'bold 26px Consolas, monospace';
+      ctx.fillText('LOCALSHELF CINEMA ARCHIVE', px + 44, y + 76);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.font = 'bold 48px "Microsoft YaHei", "Segoe UI", sans-serif';
+      const titleLines = wrapText(ctx, quote.film, pw - 88).slice(0, 2);
+      titleLines.forEach((line, idx) => {
+        ctx.fillText(line, px + 44, y + 144 + idx * 56);
+      });
+      y += 330;
     }
 
     // Quote mark accent
@@ -232,9 +324,9 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
     ctx.fillText('“', 80, y);
     y += 50;
 
-    // Primary text
+    // Primary dialogue text
     const mainText = quote.textZh || quote.textEn || '';
-    ctx.fillStyle = '#f8fafc';
+    ctx.fillStyle = '#f1f5f9';
     ctx.font = 'bold 42px "Microsoft YaHei", "Segoe UI", sans-serif';
     const mainLines = wrapText(ctx, mainText, 900).slice(0, 6);
     for (const line of mainLines) {
@@ -245,7 +337,7 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
     // Secondary English line if bilingual
     if (quote.textZh && quote.textEn) {
       y += 16;
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = '#8b9bb0';
       ctx.font = 'italic 26px Georgia, serif';
       const enLines = wrapText(ctx, `"${quote.textEn}"`, 900).slice(0, 4);
       for (const line of enLines) {
@@ -255,257 +347,275 @@ export const SubtitleDialogueStudio: React.FC<Props> = ({ quotes = DEFAULT_QUOTE
     }
 
     // Footer bar
-    ctx.strokeStyle = 'rgba(51,65,85,0.8)';
+    ctx.strokeStyle = 'rgba(148,163,184,0.22)';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(80, 1180);
-    ctx.lineTo(1000, 1180);
+    ctx.moveTo(80, 1175);
+    ctx.lineTo(1000, 1175);
     ctx.stroke();
 
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#f1f5f9';
     ctx.font = 'bold 30px "Microsoft YaHei", "Segoe UI", sans-serif';
-    ctx.fillText(`${quote.film}${quote.year ? ` (${quote.year})` : ''}`, 80, 1240);
+    ctx.fillText(`${quote.film}${quote.year ? ` (${quote.year})` : ''}`, 80, 1232);
 
-    ctx.fillStyle = '#fbbf24';
+    ctx.fillStyle = '#f59e0b';
     ctx.font = 'bold 26px Consolas, monospace';
     ctx.textAlign = 'right';
-    ctx.fillText(quote.timestamp, 1000, 1240);
+    ctx.fillText(quote.timestamp, 1000, 1232);
 
-    ctx.fillStyle = '#64748b';
+    ctx.fillStyle = '#8b9bb0';
     ctx.font = '22px "Segoe UI", sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('LocalShelf Cinema Archive · Offline Subtitle Quote Card', 80, 1292);
+    ctx.fillText('LocalShelf Cinema Archive · Offline Subtitle Quote Card', 80, 1282);
 
-    const a = document.createElement('a');
-    a.download = `localshelf_quote_${quote.film.replace(/[^a-zA-Z0-9\u4e00-\u9fff]+/g, '_')}.png`;
-    a.href = canvas.toDataURL('image/png');
-    a.click();
+    try {
+      const dataUrl = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.download = `localshelf_quote_${quote.film.replace(/[^a-zA-Z0-9\u4e00-\u9fff]+/g, '_')}.png`;
+      a.href = dataUrl;
+      a.click();
+      toast.success('已导出高清台词海报 PNG');
+    } catch {
+      toast.error('导出 PNG 失败：海报图片跨域受限，请稍后重试');
+    }
   };
 
   return (
-    <div className="space-y-6">
-      {/* Studio Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <Quote className="w-6 h-6 text-sky-400" />
-            <h2 className="text-xl font-bold text-white tracking-tight">台词原声与金句工坊 (Subtitle Dialogue Studio)</h2>
-          </div>
-          <p className="text-xs text-slate-400 mt-1">
-            SQLite FTS5 全库 SRT/ASS 字幕毫秒级检索 · 定位时间轴唤起播放 · 高清金句海报 PNG 离线导出
-          </p>
-        </div>
-
-        {/* Full-Library FTS5 Subtitle Search Input */}
-        <div className="relative w-full md:w-96">
-          {searching ? (
-            <Loader2 className="w-4 h-4 text-sky-400 animate-spin absolute left-3 top-2.5" />
-          ) : (
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-          )}
-          <input
-            type="text"
-            placeholder="全文检索本地所有 SRT/ASS 字幕台词、电影名..."
+    <div className="space-y-4">
+      <StudioHeader
+        icon={Quote}
+        title="台词原声与金句工坊"
+        subtitleEn="Subtitle Dialogue Studio"
+        description="SQLite FTS5 全库 SRT/ASS 字幕毫秒级检索 · 定位时间轴唤起播放 · 高清金句海报 PNG 离线导出"
+        actions={
+          <SearchInput
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 transition-colors select-text"
+            onChange={setSearchQuery}
+            loading={searching}
+            placeholder="全文检索本地 SRT/ASS 字幕台词、电影名..."
+            className="w-full md:w-96"
           />
-        </div>
-      </div>
-
-      {toast && (
-        <div className="px-4 py-2 rounded-xl bg-sky-500/15 border border-sky-500/30 text-xs text-sky-300">
-          {toast}
-        </div>
-      )}
+        }
+      />
 
       {searchQuery.trim() && ftsQuotes !== null && (
-        <div className="text-xs text-slate-400 flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2 text-xs text-ink-muted px-1">
           <span>
-            FTS5 全库字幕检索「<span className="text-sky-300 font-semibold">{searchQuery}</span>」共命中{' '}
-            <span className="text-white font-mono font-bold">{displayedQuotes.length}</span> 条台词
+            FTS5 全库字幕检索「<span className="text-accent font-semibold">{searchQuery.trim()}</span>」共命中{' '}
+            <span className="text-ink-primary font-mono tabular-nums font-semibold">
+              {displayedQuotes.length}
+            </span>{' '}
+            条台词
           </span>
-          <button onClick={() => setSearchQuery('')} className="text-sky-400 hover:text-sky-300">
+          <Button
+            variant="ghost"
+            size="xs"
+            leftIcon={<RotateCcw className="w-3 h-3" />}
+            onClick={() => setSearchQuery('')}
+          >
             清除检索
-          </button>
+          </Button>
         </div>
       )}
 
       {/* Quote Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        {displayedQuotes.map((quote) => (
-          <div
-            key={quote.id}
-            className="group relative bg-slate-900/70 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col justify-between hover:border-sky-500/50 hover:shadow-sky-500/10 transition-all duration-300"
-          >
-            {/* Backdrop Visual */}
-            <div className="relative h-40 overflow-hidden">
-              <QuotePoster
-                src={quote.poster}
-                alt={quote.film}
-                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 opacity-60"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-slate-900 via-slate-900/60 to-transparent" />
-
-              {/* Badges on poster */}
-              <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2">
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-black/60 backdrop-blur-md text-sky-300 border border-sky-400/30 truncate">
-                  {quote.badge}
-                </span>
-
-                <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-black/60 backdrop-blur-md text-amber-300 border border-amber-400/30 shrink-0">
-                  <Clock className="w-3 h-3 text-amber-400" />
-                  {quote.timestamp}
-                </span>
-              </div>
-
-              {/* Film Title on backdrop */}
-              <div className="absolute bottom-2 left-4 right-4">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
-                  <Film className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  <span className="truncate">{quote.film}</span>
-                  {quote.year ? <span className="text-slate-400 font-normal shrink-0">({quote.year})</span> : null}
-                </div>
-                <div className="text-[11px] text-slate-300 font-medium truncate">{quote.speaker}</div>
-              </div>
-            </div>
-
-            {/* Dialogue Text Content */}
-            <div className="p-5 flex-1 flex flex-col justify-between space-y-4">
-              <div className="space-y-2">
-                <p className="text-sm font-semibold text-slate-100 leading-relaxed italic">
-                  {quote.textZh ? `“${quote.textZh}”` : `"${quote.textEn}"`}
-                </p>
-                {quote.textZh && quote.textEn ? (
-                  <p className="text-xs text-slate-400 leading-relaxed font-serif">"{quote.textEn}"</p>
-                ) : null}
-              </div>
-
-              {/* Action Buttons */}
-              <div className="pt-3 border-t border-slate-800 flex items-center justify-between gap-1.5 text-xs">
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => setSelectedQuote(quote)}
-                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 transition-colors font-medium text-[11px]"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-sky-400" />
-                    海报卡
-                  </button>
-                  {quote.resourceId && (
-                    <button
-                      onClick={() => playAtTimestamp(quote)}
-                      title={`跳转至 ${quote.timestamp} 播放原片`}
-                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 transition-colors font-medium text-[11px]"
-                    >
-                      <Play className="w-3 h-3 fill-current" />
-                      此刻播放
-                    </button>
-                  )}
-                </div>
-
-                <button
-                  onClick={() => handleCopy(quote)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors text-[11px]"
-                >
-                  {copiedId === quote.id ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="text-emerald-400">已复制</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>复制</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-        ))}
-        {displayedQuotes.length === 0 && (
-          <div className="col-span-full py-12 text-center text-sm text-slate-500">
-            没有匹配「{searchQuery}」的本地字幕台词。
-          </div>
-        )}
-      </div>
-
-      {/* Quote Poster Card Modal */}
-      {selectedQuote && (
-        <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-          onClick={() => setSelectedQuote(null)}
-        >
-          <div
-            className="bg-slate-950 border border-slate-700 max-w-lg w-full rounded-3xl p-6 shadow-2xl space-y-6 relative"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Card Header */}
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-amber-400" />
-                <h3 className="text-sm font-bold text-white">影视金句原声海报卡片</h3>
-              </div>
-              <button
-                onClick={() => setSelectedQuote(null)}
-                className="text-slate-400 hover:text-white text-xs px-2 py-1 rounded-lg bg-slate-900 border border-slate-800"
+      {displayedQuotes.length === 0 ? (
+        <EmptyState
+          icon={<Quote className="w-5 h-5" />}
+          title={searchQuery.trim() ? `没有匹配「${searchQuery.trim()}」的本地字幕台词` : '暂无已索引的台词金句'}
+          description="挂载含外挂 .srt/.ass 字幕的电影目录，或在电影详情中点击“提取内封字幕至台词库”即可实时检索。"
+          action={
+            searchQuery.trim() ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+                onClick={() => setSearchQuery('')}
               >
-                关闭
-              </button>
-            </div>
+                清除检索条件
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {displayedQuotes.map((quote) => (
+            <article
+              key={quote.id}
+              className="group bg-surface border border-border-subtle hover:border-accent-border rounded-xl overflow-hidden flex flex-col justify-between transition-colors duration-150 ease-studio"
+            >
+              {/* Backdrop Visual */}
+              <div className="relative h-36 overflow-hidden bg-inset border-b border-border-subtle">
+                <QuotePoster
+                  src={quote.poster}
+                  alt={quote.film}
+                  filmTitle={quote.film}
+                  className="w-full h-full object-cover opacity-70 group-hover:scale-105 transition-transform duration-300 ease-studio"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-surface via-surface/50 to-transparent" />
 
-            {/* Poster Card Preview */}
-            <div className="bg-gradient-to-b from-slate-900 to-black p-6 rounded-2xl border border-slate-800 shadow-inner space-y-6 text-center">
-              <QuotePoster
-                src={selectedQuote.poster}
-                alt={selectedQuote.film}
-                className="w-full h-44 object-cover rounded-xl shadow-md border border-slate-700/80"
-              />
+                <div className="absolute top-2.5 left-3 right-3 flex items-center justify-between gap-2">
+                  <Badge tone="accent" size="xs" className="max-w-[65%] truncate">
+                    {quote.badge}
+                  </Badge>
+                  <Badge
+                    tone="warning"
+                    mono
+                    size="xs"
+                    icon={<Clock className="w-3 h-3" aria-hidden="true" />}
+                  >
+                    {quote.timestamp}
+                  </Badge>
+                </div>
 
-              <div className="space-y-3 px-2">
-                <p className="text-base font-bold text-white leading-relaxed">
-                  {selectedQuote.textZh ? `“${selectedQuote.textZh}”` : `"${selectedQuote.textEn}"`}
-                </p>
-                {selectedQuote.textZh && selectedQuote.textEn ? (
-                  <p className="text-xs text-slate-400 leading-relaxed font-serif italic">"{selectedQuote.textEn}"</p>
-                ) : null}
-              </div>
-
-              <div className="pt-4 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400 px-2">
-                <div className="text-left">
-                  <div className="font-bold text-slate-200">{selectedQuote.speaker}</div>
-                  <div className="text-[10px] text-slate-500">
-                    {selectedQuote.film}{selectedQuote.year ? ` (${selectedQuote.year})` : ''}
+                <div className="absolute bottom-2.5 left-3.5 right-3.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-primary select-text">
+                    <Film className="w-3.5 h-3.5 text-accent shrink-0" aria-hidden="true" />
+                    <span className="truncate">{quote.film}</span>
+                    {quote.year ? (
+                      <span className="text-ink-muted font-normal tabular-nums shrink-0">
+                        ({quote.year})
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="text-[11px] text-ink-muted truncate select-text mt-0.5">
+                    {quote.speaker}
                   </div>
                 </div>
+              </div>
 
-                <div className="font-mono text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                  {selectedQuote.timestamp}
+              {/* Selectable Dialogue Copy */}
+              <div className="p-4 flex-1 flex flex-col justify-between gap-4">
+                <div className="space-y-2 select-text">
+                  <p className="text-[13px] font-semibold text-ink-primary leading-relaxed">
+                    {quote.textZh ? `“${quote.textZh}”` : `"${quote.textEn}"`}
+                  </p>
+                  {quote.textZh && quote.textEn ? (
+                    <p className="text-xs text-ink-muted leading-relaxed italic">
+                      "{quote.textEn}"
+                    </p>
+                  ) : null}
+                </div>
+
+                {/* Action Row */}
+                <div className="pt-3 border-t border-border-subtle flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      leftIcon={<Sparkles className="w-3 h-3 text-accent" />}
+                      onClick={() => setSelectedQuote(quote)}
+                    >
+                      海报卡
+                    </Button>
+                    {quote.resourceId && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        leftIcon={<Play className="w-3 h-3 text-bio fill-current" />}
+                        title={`跳转至 ${quote.timestamp} 播放原片`}
+                        onClick={() => playAtTimestamp(quote)}
+                      >
+                        此刻播放
+                      </Button>
+                    )}
+                  </div>
+
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    leftIcon={
+                      copiedId === quote.id ? (
+                        <Check className="w-3 h-3 text-bio" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )
+                    }
+                    onClick={() => handleCopy(quote)}
+                  >
+                    {copiedId === quote.id ? '已复制' : '复制'}
+                  </Button>
                 </div>
               </div>
-            </div>
-
-            {/* Modal Actions */}
-            <div className="flex items-center justify-end gap-2">
-              <button
-                onClick={() => handleCopy(selectedQuote)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-colors flex items-center gap-1.5"
-              >
-                <Copy className="w-4 h-4" />
-                复制台词
-              </button>
-              <button
-                onClick={() => downloadPosterPng(selectedQuote)}
-                className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-black font-bold text-xs transition-colors flex items-center gap-1.5"
-              >
-                <Download className="w-4 h-4" />
-                导出高清海报 PNG
-              </button>
-            </div>
-          </div>
+            </article>
+          ))}
         </div>
       )}
+
+      {/* Quote Poster Card Modal */}
+      <Modal
+        open={Boolean(selectedQuote)}
+        onClose={() => setSelectedQuote(null)}
+        size="sm"
+        icon={<Sparkles className="w-4 h-4 text-warning" />}
+        title="影视金句原声海报卡片"
+        subtitle={
+          selectedQuote
+            ? `${selectedQuote.film}${selectedQuote.year ? ` (${selectedQuote.year})` : ''} · ${selectedQuote.timestamp}`
+            : undefined
+        }
+        footer={
+          selectedQuote ? (
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<Copy className="w-3.5 h-3.5" />}
+                onClick={() => handleCopy(selectedQuote)}
+              >
+                复制台词
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<Download className="w-3.5 h-3.5" />}
+                onClick={() => downloadPosterPng(selectedQuote)}
+              >
+                导出高清海报 PNG
+              </Button>
+            </>
+          ) : undefined
+        }
+      >
+        {selectedQuote && (
+          <div className="bg-inset p-5 rounded-xl border border-border-subtle space-y-5 text-center">
+            <QuotePoster
+              src={selectedQuote.poster}
+              alt={selectedQuote.film}
+              filmTitle={selectedQuote.film}
+              className="w-full h-44 object-cover rounded-lg border border-border-subtle"
+            />
+
+            <div className="space-y-2.5 px-2 select-text">
+              <p className="text-sm font-semibold text-ink-primary leading-relaxed">
+                {selectedQuote.textZh ? `“${selectedQuote.textZh}”` : `"${selectedQuote.textEn}"`}
+              </p>
+              {selectedQuote.textZh && selectedQuote.textEn ? (
+                <p className="text-xs text-ink-muted leading-relaxed italic">
+                  "{selectedQuote.textEn}"
+                </p>
+              ) : null}
+            </div>
+
+            <div className="pt-3.5 border-t border-border-subtle flex items-center justify-between text-[11px] text-ink-muted px-1">
+              <div className="text-left min-w-0">
+                <div className="font-semibold text-ink-secondary truncate">
+                  {selectedQuote.speaker}
+                </div>
+                <div className="text-[11px] text-ink-muted truncate">
+                  {selectedQuote.film}
+                  {selectedQuote.year ? ` (${selectedQuote.year})` : ''}
+                </div>
+              </div>
+              <Badge tone="warning" mono size="xs">
+                {selectedQuote.timestamp}
+              </Badge>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };
+
 export default SubtitleDialogueStudio;

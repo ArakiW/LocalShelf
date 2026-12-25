@@ -1,53 +1,39 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Music, Play, Pause, SkipForward, SkipBack, Volume2, Disc, ListMusic,
-  Search, Shuffle, Repeat, Heart, ExternalLink, ChevronLeft, ChevronRight,
+  Disc,
+  ExternalLink,
+  Heart,
+  ListMusic,
+  Music,
+  Pause,
+  Play,
+  Repeat,
+  RotateCcw,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Volume2,
 } from 'lucide-react';
-import { apiGet, apiSend, apiUrl, buildQuery } from '../api';
+import { apiGet, apiSend, apiUrl, buildQuery, formatDuration, isAbortError, openExternalMedia } from '../api';
+import { useFacets } from '../hooks';
+import {
+  Badge,
+  Button,
+  CardGridSkeleton,
+  EmptyState,
+  FilterPill,
+  Pagination,
+  Panel,
+  SearchInput,
+  SelectField,
+  StudioHeader,
+  Toolbar,
+  useToast,
+} from './ui';
+import { AudioSpectrumCanvas } from './music/AudioSpectrumCanvas';
+import type { Album, AudioProgress, MusicController, NowPlayingState } from '../types';
 
-interface Track {
-  trackNo: number;
-  title: string;
-  artist: string;
-  duration: string;
-  sampleRate: string;
-  bitDepth: string;
-  durationSeconds?: number | null;
-  resourceId?: string;
-  mediaUrl?: string;
-  playable?: boolean;
-  format?: string;
-}
-
-interface Album {
-  id: string;
-  title: string;
-  artist: string;
-  year: number | null;
-  genre: string;
-  format: string;
-  cover: string | null;
-  favorite?: boolean;
-  tracks: Track[];
-}
-
-export interface NowPlayingState {
-  trackTitle: string;
-  artist: string;
-  albumTitle: string;
-  cover: string | null;
-  format: string;
-  isPlaying: boolean;
-  position: number;
-  length: number;
-}
-
-export interface MusicController {
-  togglePlay: () => void;
-  next: () => void;
-  prev: () => void;
-  stop: () => void;
-}
+export type { MusicController, NowPlayingState };
 
 interface Props {
   albums?: Album[];
@@ -55,66 +41,110 @@ interface Props {
   controllerRef?: React.MutableRefObject<MusicController | null>;
 }
 
+const PAGE_SIZE = 24;
+
 export const LocalMusicStudio: React.FC<Props> = ({ onNowPlayingChange, controllerRef }) => {
+  const { facets } = useFacets();
+  const toast = useToast();
+
   const [albums, setAlbums] = useState<Album[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
+  const [loading, setLoading] = useState(false);
+
   const [q, setQ] = useState('');
   const [fmtFilter, setFmtFilter] = useState('');
   const [favoriteOnly, setFavoriteOnly] = useState(false);
-  const [facets, setFacets] = useState<any>({});
 
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
   const [currentTrackIndex, setCurrentTrackIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [hasActivatedSession, setHasActivatedSession] = useState<boolean>(false);
   const [shuffle, setShuffle] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>('all');
   const [volume, setVolume] = useState<number>(85);
   const [position, setPosition] = useState(0);
   const [length, setLength] = useState(0);
   const [playError, setPlayError] = useState<string | null>(null);
-  const [bars, setBars] = useState<number[]>(Array(16).fill(12));
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const sourceAttachedRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    apiGet<any>('/api/facets').then(setFacets).catch(() => {});
+  // Refs to avoid stale closures and decouple progress ticks from App.tsx
+  const isPlayingRef = useRef<boolean>(false);
+  isPlayingRef.current = isPlaying;
+
+  const progressRef = useRef<AudioProgress>({ position: 0, length: 0 });
+  const progressListenersRef = useRef<Set<(p: AudioProgress) => void>>(new Set());
+
+  const broadcastProgress = useCallback((next: AudioProgress) => {
+    progressRef.current = next;
+    progressListenersRef.current.forEach((listener) => listener(next));
   }, []);
 
-  const loadAlbums = useCallback(() => {
-    apiGet<any>(`/api/albums${buildQuery({ q, format: fmtFilter, favorite: favoriteOnly || undefined, page, pageSize: 24 })}`)
-      .then((res) => {
-        const list = res.items || [];
-        setAlbums(list);
-        setTotal(res.total || 0);
-        setTotalPages(res.totalPages || 1);
-        if (list.length && (!selectedId || !list.some((a: Album) => a.id === selectedId))) {
-          setSelectedId(list[0].id);
-          setCurrentTrackIndex(0);
-        }
-      })
-      .catch(() => {});
-  }, [q, fmtFilter, favoriteOnly, page, selectedId]);
+  // Load paginated albums — deliberately excludes `selectedId` so clicking an album fires 0 GETs
+  const loadAlbums = useCallback(
+    (signal?: AbortSignal) => {
+      setLoading(true);
+      const qs = buildQuery({
+        q,
+        format: fmtFilter,
+        favorite: favoriteOnly || undefined,
+        page,
+        pageSize: PAGE_SIZE,
+      });
+      apiGet<{ items?: Album[]; total?: number; totalPages?: number }>(`/api/albums${qs}`, signal)
+        .then((res) => {
+          if (signal?.aborted) return;
+          const list = res.items || [];
+          setAlbums(list);
+          setTotal(res.total || 0);
+          setTotalPages(res.totalPages || 1);
+          setSelectedId((prev) => {
+            if (prev && list.some((a) => a.id === prev)) return prev;
+            if (list.length > 0) {
+              setCurrentTrackIndex(0);
+              return list[0].id;
+            }
+            return undefined;
+          });
+        })
+        .catch((err) => {
+          if (!isAbortError(err)) {
+            toast.error('专辑列表载入失败，请检查本地引擎连接');
+          }
+        })
+        .finally(() => {
+          if (!signal?.aborted) setLoading(false);
+        });
+    },
+    [q, fmtFilter, favoriteOnly, page, toast]
+  );
 
   useEffect(() => {
-    const t = setTimeout(loadAlbums, 120);
-    return () => clearTimeout(t);
+    const controller = new AbortController();
+    const t = window.setTimeout(() => loadAlbums(controller.signal), 120);
+    return () => {
+      window.clearTimeout(t);
+      controller.abort();
+    };
   }, [loadAlbums]);
 
   const selectedAlbum = albums.find((a) => a.id === selectedId) || albums[0];
   const activeTrack = selectedAlbum?.tracks[currentTrackIndex] || selectedAlbum?.tracks[0];
   const src = activeTrack?.playable && activeTrack.mediaUrl ? apiUrl(activeTrack.mediaUrl) : '';
+  const activeDurationSec = activeTrack?.durationSeconds || 0;
 
-  // Attach real Web Audio API AnalyserNode for genuine live spectrum visualization
-  const ensureAnalyser = () => {
+  const ensureAnalyser = useCallback(() => {
     const el = audioRef.current;
     if (!el || sourceAttachedRef.current) return;
     try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
       const analyser = ctx.createAnalyser();
@@ -126,35 +156,28 @@ export const LocalMusicStudio: React.FC<Props> = ({ onNowPlayingChange, controll
       analyserRef.current = analyser;
       sourceAttachedRef.current = true;
     } catch {
-      /* fallback animation if browser blocks AudioContext */
+      /* Fallback synthetic visualizer when AudioContext is restricted */
     }
-  };
+  }, []);
 
+  // Cleanly release AudioContext on unmount
   useEffect(() => {
-    if (!isPlaying) {
-      setBars(Array(16).fill(12));
-      return;
-    }
-    let raf = 0;
-    const data = new Uint8Array(32);
-    const loop = () => {
-      if (analyserRef.current && src) {
-        analyserRef.current.getByteFrequencyData(data);
-        setBars(Array.from({ length: 16 }, (_, i) => Math.max(12, Math.round((data[i] / 255) * 100))));
-      } else {
-        const t = Date.now() / 180;
-        setBars(Array.from({ length: 16 }, (_, i) => Math.round(25 + Math.abs(Math.sin(t + i * 0.7)) * 65)));
+    return () => {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      analyserRef.current = null;
+      if (ctx && ctx.state !== 'closed') {
+        ctx.close().catch(() => {});
       }
-      raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [isPlaying, src]);
+  }, []);
 
+  // Load new track src without stale closures
   useEffect(() => {
     const el = audioRef.current;
     setPosition(0);
-    setLength(activeTrack?.durationSeconds || 0);
+    setLength(activeDurationSec);
+    broadcastProgress({ position: 0, length: activeDurationSec });
     setPlayError(null);
     if (!el) return;
     if (!src) {
@@ -163,95 +186,106 @@ export const LocalMusicStudio: React.FC<Props> = ({ onNowPlayingChange, controll
       return;
     }
     el.src = src;
-    if (isPlaying) {
+    if (isPlayingRef.current) {
       ensureAnalyser();
       audioCtxRef.current?.resume().catch(() => {});
-      el.play().catch((e) => setPlayError(String(e?.message || e)));
+      el.play().catch((e: unknown) => setPlayError(e instanceof Error ? e.message : String(e)));
     }
-  }, [src]);
+  }, [src, activeDurationSec, ensureAnalyser, broadcastProgress]);
 
+  // React to play/pause toggles
   useEffect(() => {
     const el = audioRef.current;
     if (!el || !src) return;
     if (isPlaying) {
+      setHasActivatedSession(true);
       ensureAnalyser();
       audioCtxRef.current?.resume().catch(() => {});
-      el.play().catch((e) => setPlayError(String(e?.message || e)));
+      el.play().catch((e: unknown) => setPlayError(e instanceof Error ? e.message : String(e)));
     } else {
       el.pause();
     }
-  }, [isPlaying]);
+  }, [isPlaying, src, ensureAnalyser]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = volume / 100;
   }, [volume]);
 
   const toggleFavorite = async (album: Album) => {
-    const updated = await apiSend<any>('POST', '/api/curation', { assetId: album.id, favorite: !album.favorite }).catch(() => null);
-    if (updated) {
-      setAlbums((prev) => prev.map((a) => (a.id === album.id ? { ...a, favorite: updated.favorite } : a)));
+    try {
+      const updated = await apiSend<{ favorite?: boolean }>('POST', '/api/curation', {
+        assetId: album.id,
+        favorite: !album.favorite,
+      });
+      setAlbums((prev) =>
+        prev.map((a) => (a.id === album.id ? { ...a, favorite: updated.favorite } : a))
+      );
+      toast.success(updated.favorite ? `已收藏专辑「${album.title}」` : `已取消收藏「${album.title}」`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新收藏状态失败');
     }
   };
 
-  const handleNext = () => {
-    if (!selectedAlbum) return;
+  const handleNext = useCallback(() => {
+    if (!selectedAlbum || selectedAlbum.tracks.length === 0) return;
     const n = selectedAlbum.tracks.length;
     if (shuffle && n > 1) {
-      setCurrentTrackIndex(Math.floor(Math.random() * n));
+      setCurrentTrackIndex((prev) => {
+        const next = Math.floor(Math.random() * n);
+        return next === prev ? (prev + 1) % n : next;
+      });
     } else {
       setCurrentTrackIndex((prev) => (prev + 1) % n);
     }
-  };
+  }, [selectedAlbum, shuffle]);
 
-  const handlePrev = () => {
-    if (!selectedAlbum) return;
+  const handlePrev = useCallback(() => {
+    if (!selectedAlbum || selectedAlbum.tracks.length === 0) return;
     const n = selectedAlbum.tracks.length;
     setCurrentTrackIndex((prev) => (prev - 1 + n) % n);
-  };
+  }, [selectedAlbum]);
 
-  const fmt = (sec: number) => {
-    const t = Math.max(0, Math.floor(sec || 0));
-    const h = Math.floor(t / 3600);
-    const m = Math.floor((t % 3600) / 60);
-    const ss = String(t % 60).padStart(2, '0');
-    return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${String(m).padStart(2, '0')}:${ss}`;
-  };
+  const transportRef = useRef({ next: handleNext, prev: handlePrev });
+  transportRef.current = { next: handleNext, prev: handlePrev };
 
-  const seek = (e: React.MouseEvent<HTMLDivElement>) => {
-    const el = audioRef.current;
-    if (!el || !src || !length) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    el.currentTime = ((e.clientX - rect.left) / rect.width) * length;
-  };
-
-  const openExternal = async (resId?: string) => {
-    if (!resId) return;
-    await apiSend('POST', '/api/system/open', { resourceId: resId, player: 'default' }).catch(() => {});
-  };
-
-  const progressPct = length ? Math.min(100, (position / length) * 100) : 0;
-
-  // Expose live transport controller & playback state to App.tsx persistent mini-player
+  // Wire stable MusicController (with direct progress pub-sub for MiniAudioPlayer)
   useEffect(() => {
-    if (controllerRef) {
-      controllerRef.current = {
-        togglePlay: () => setIsPlaying((p) => !p),
-        next: handleNext,
-        prev: handlePrev,
-        stop: () => {
-          setIsPlaying(false);
-          if (audioRef.current) audioRef.current.pause();
-          onNowPlayingChange?.(null);
-        },
-      };
-    }
-  });
+    if (!controllerRef) return;
+    controllerRef.current = {
+      togglePlay: () => {
+        setHasActivatedSession(true);
+        setIsPlaying((p) => !p);
+      },
+      next: () => transportRef.current.next(),
+      prev: () => transportRef.current.prev(),
+      stop: () => {
+        setIsPlaying(false);
+        setHasActivatedSession(false);
+        if (audioRef.current) {
+          audioRef.current.pause();
+          audioRef.current.currentTime = 0;
+        }
+        setPosition(0);
+        broadcastProgress({ position: 0, length: 0 });
+        onNowPlayingChange?.(null);
+      },
+      subscribeProgress: (listener) => {
+        progressListenersRef.current.add(listener);
+        listener(progressRef.current);
+        return () => {
+          progressListenersRef.current.delete(listener);
+        };
+      },
+    };
+    return () => {
+      controllerRef.current = null;
+    };
+  }, [controllerRef, onNowPlayingChange, broadcastProgress]);
 
+  // Emit NowPlaying metadata ONLY when track / album / play-state changes (NOT on timeupdate!)
   useEffect(() => {
     if (!onNowPlayingChange) return;
-    if (!selectedAlbum || !activeTrack || (!isPlaying && position === 0)) {
-      return;
-    }
+    if (!selectedAlbum || !activeTrack || !hasActivatedSession) return;
     onNowPlayingChange({
       trackTitle: activeTrack.title,
       artist: activeTrack.artist,
@@ -259,19 +293,66 @@ export const LocalMusicStudio: React.FC<Props> = ({ onNowPlayingChange, controll
       cover: selectedAlbum.cover,
       format: `${activeTrack.sampleRate} · ${activeTrack.bitDepth}`,
       isPlaying,
-      position,
-      length,
+      position: progressRef.current.position,
+      length: progressRef.current.length,
     });
-  }, [selectedAlbum, activeTrack, isPlaying, position, length, onNowPlayingChange]);
+  }, [
+    selectedAlbum?.id,
+    selectedAlbum?.title,
+    selectedAlbum?.cover,
+    activeTrack?.title,
+    activeTrack?.artist,
+    activeTrack?.sampleRate,
+    activeTrack?.bitDepth,
+    isPlaying,
+    hasActivatedSession,
+    onNowPlayingChange,
+  ]);
+
+  const seek = (e: React.MouseEvent<HTMLDivElement>) => {
+    const el = audioRef.current;
+    if (!el || !src || !length) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nextPos = Math.max(0, Math.min(length, ((e.clientX - rect.left) / rect.width) * length));
+    el.currentTime = nextPos;
+    setPosition(nextPos);
+    broadcastProgress({ position: nextPos, length });
+  };
+
+  const openExternal = async (resId?: string) => {
+    if (!resId) return;
+    try {
+      const res = await openExternalMedia({ resourceId: resId, player: 'default' });
+      toast.info(`已调用 ${res.player || '系统播放器'} 播放无损音轨`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '外置播放器启动失败');
+    }
+  };
+
+  const hasFilters = Boolean(q || fmtFilter || favoriteOnly);
+  const progressPct = length > 0 ? Math.min(100, (position / length) * 100) : 0;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <audio
         ref={audioRef}
         crossOrigin="anonymous"
         preload="metadata"
-        onTimeUpdate={(e) => setPosition(e.currentTarget.currentTime)}
-        onLoadedMetadata={(e) => isFinite(e.currentTarget.duration) && setLength(e.currentTarget.duration)}
+        onTimeUpdate={(e) => {
+          const cur = e.currentTarget.currentTime;
+          const dur = Number.isFinite(e.currentTarget.duration)
+            ? e.currentTarget.duration
+            : progressRef.current.length;
+          setPosition(cur);
+          broadcastProgress({ position: cur, length: dur });
+        }}
+        onLoadedMetadata={(e) => {
+          if (Number.isFinite(e.currentTarget.duration)) {
+            const dur = e.currentTarget.duration;
+            setLength(dur);
+            broadcastProgress({ position: e.currentTarget.currentTime, length: dur });
+          }
+        }}
         onEnded={() => {
           if (!selectedAlbum) return;
           if (repeatMode === 'one' && audioRef.current) {
@@ -283,274 +364,452 @@ export const LocalMusicStudio: React.FC<Props> = ({ onNowPlayingChange, controll
             setIsPlaying(false);
           }
         }}
-        onError={() => src && setPlayError('此音频格式需通过系统播放器解码。')}
+        onError={() => src && setPlayError('此音频编码暂不支持内置解码，请使用系统 Hi-Fi 播放器直解。')}
       />
 
-      {/* Header + Search/Filter */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <Music className="w-6 h-6 text-amber-400" />
-            <h2 className="text-xl font-bold text-white tracking-tight">黑胶与本地无损音乐工坊 (Vinyl &amp; Audiophile Studio)</h2>
-          </div>
-          <p className="text-xs text-slate-400 mt-1">
-            Hi-Res FLAC / WAV / DSD 母带归档 · 实时 Web Audio 频谱仪 · 共 {total.toLocaleString()} 张专辑
-          </p>
-        </div>
+      <StudioHeader
+        icon={Music}
+        title="黑胶与本地无损音乐工坊"
+        subtitleEn="Vinyl & Hi-Res Audio"
+        description={
+          <>
+            Hi-Res FLAC / WAV / DSD 母带归档 · 实时 Web Audio 频谱仪 · 跨工坊持久迷你播控 · 共{' '}
+            <span className="font-mono tabular-nums text-ink-secondary">{total.toLocaleString()}</span> 张专辑
+          </>
+        }
+        actions={
+          hasFilters ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+              onClick={() => {
+                setQ('');
+                setFmtFilter('');
+                setFavoriteOnly(false);
+                setPage(1);
+              }}
+            >
+              重置筛选
+            </Button>
+          ) : undefined
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
-            <input
+      <Toolbar
+        primary={
+          <>
+            <SearchInput
               value={q}
-              onChange={(e) => { setQ(e.target.value); setPage(1); }}
+              onChange={(val) => {
+                setQ(val);
+                setPage(1);
+              }}
               placeholder="搜索专辑、歌手、曲目..."
-              className="pl-8 pr-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white w-52 focus:outline-none focus:border-amber-400 select-text"
+              className="flex-1 min-w-[200px] max-w-sm"
             />
-          </div>
-          <select
-            value={fmtFilter}
-            onChange={(e) => { setFmtFilter(e.target.value); setPage(1); }}
-            className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-200"
-          >
-            <option value="">全部格式</option>
-            {(facets.musicFormats || []).map((f: any) => (
-              <option key={f.value} value={f.value}>{f.value} ({f.count})</option>
-            ))}
-          </select>
-          <button
-            onClick={() => { setFavoriteOnly(!favoriteOnly); setPage(1); }}
-            className={`px-2.5 py-1.5 rounded-xl font-semibold border ${
-              favoriteOnly ? 'bg-rose-500 text-white border-transparent' : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-            }`}
-          >
-            ♥ 仅收藏
-          </button>
-        </div>
-      </div>
+            <SelectField
+              aria-label="按音频格式筛选"
+              value={fmtFilter}
+              onChange={(val) => {
+                setFmtFilter(val);
+                setPage(1);
+              }}
+              placeholder="全部音频格式"
+              options={(facets.musicFormats || []).map((f) => ({
+                value: f.value,
+                label: `${f.value} (${f.count})`,
+              }))}
+            />
+            <FilterPill
+              active={favoriteOnly}
+              tone="danger"
+              icon={<Heart className={`w-3 h-3 ${favoriteOnly ? 'fill-current' : ''}`} />}
+              onClick={() => {
+                setFavoriteOnly((v) => !v);
+                setPage(1);
+              }}
+            >
+              仅收藏
+            </FilterPill>
+          </>
+        }
+      />
 
-      {!selectedAlbum || !activeTrack ? (
-        <div className="py-16 text-center text-sm text-slate-500">当前筛选条件下暂无音乐专辑。</div>
+      {loading && albums.length === 0 ? (
+        <CardGridSkeleton count={8} aspect="card" />
+      ) : !selectedAlbum || !activeTrack ? (
+        <EmptyState
+          icon={<Disc className="w-5 h-5" />}
+          title="当前筛选条件下暂无音乐专辑"
+          description="尝试清除筛选关键词，或在硬盘仓中挂载本地 FLAC / WAV / DSD 音乐文件夹。"
+          action={
+            hasFilters ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+                onClick={() => {
+                  setQ('');
+                  setFmtFilter('');
+                  setFavoriteOnly(false);
+                  setPage(1);
+                }}
+              >
+                清除筛选条件
+              </Button>
+            ) : undefined
+          }
+        />
       ) : (
         <>
           {/* Turntable & Tracklist */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <div className="lg:col-span-7 bg-slate-900/60 border border-slate-800/80 rounded-2xl p-6 shadow-2xl flex flex-col justify-between">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <Panel
+              variant="surface"
+              padding="lg"
+              className="lg:col-span-7 flex flex-col justify-between"
+            >
               <div className="flex flex-col sm:flex-row items-center gap-6">
-                {/* Spinning Vinyl */}
-                <div className="relative">
-                  <div className="w-44 h-44 sm:w-52 sm:h-52 rounded-full bg-neutral-950 p-2 shadow-2xl ring-4 ring-neutral-800/80 flex items-center justify-center relative overflow-hidden">
-                    <div className="absolute inset-3 rounded-full border border-neutral-800/60 opacity-60" />
-                    <div className="absolute inset-7 rounded-full border border-neutral-800/40 opacity-40" />
-                    <div className="absolute inset-11 rounded-full border border-neutral-800/30 opacity-40" />
+                {/* Spinning Vinyl Platter */}
+                <div className="relative shrink-0">
+                  <div className="w-44 h-44 sm:w-48 sm:h-48 rounded-full bg-inset p-2 ring-2 ring-border-default flex items-center justify-center relative overflow-hidden">
+                    <div className="absolute inset-3 rounded-full border border-border-subtle opacity-70" />
+                    <div className="absolute inset-7 rounded-full border border-border-subtle opacity-50" />
+                    <div className="absolute inset-11 rounded-full border border-border-subtle opacity-40" />
                     <div
-                      className={`w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden border-2 border-amber-500/40 relative z-10 ${isPlaying ? 'animate-spin' : ''}`}
-                      style={{ animationDuration: '4s' }}
+                      className={`w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden border-2 border-warning-border relative z-10 ${
+                        isPlaying ? 'animate-spin' : ''
+                      }`}
+                      style={{ animationDuration: '5s' }}
                     >
                       {selectedAlbum.cover ? (
-                        <img src={apiUrl(selectedAlbum.cover)} alt={selectedAlbum.title} className="w-full h-full object-cover" />
+                        <img
+                          src={apiUrl(selectedAlbum.cover)}
+                          alt={selectedAlbum.title}
+                          className="w-full h-full object-cover"
+                        />
                       ) : (
-                        <div className="w-full h-full bg-gradient-to-br from-amber-700 to-slate-900" />
+                        <div className="w-full h-full bg-elevated flex items-center justify-center">
+                          <Disc className="w-8 h-8 text-ink-muted" aria-hidden="true" />
+                        </div>
                       )}
-                      <div className="absolute inset-0 m-auto w-3.5 h-3.5 rounded-full bg-neutral-900 border border-neutral-600" />
+                      <div className="absolute inset-0 m-auto w-3.5 h-3.5 rounded-full bg-inset border border-border-strong" />
                     </div>
                   </div>
-                  <div className={`absolute top-2 right-2 w-12 h-1 bg-amber-400/80 rounded-full origin-right transition-transform duration-500 ${isPlaying ? 'rotate-12' : '-rotate-12 opacity-50'}`} />
+                  <div
+                    className={`absolute top-2.5 right-2 w-12 h-1 bg-warning/80 rounded-full origin-right transition-transform duration-300 ease-studio ${
+                      isPlaying ? 'rotate-12' : '-rotate-12 opacity-40'
+                    }`}
+                    aria-hidden="true"
+                  />
                 </div>
 
-                {/* Now Playing + Live Spectrum */}
+                {/* Now Playing Details + Zero-Rerender Canvas Spectrum */}
                 <div className="flex-1 text-center sm:text-left space-y-2 min-w-0">
                   <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
-                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">{activeTrack.sampleRate}</span>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30">{activeTrack.bitDepth}</span>
-                    <button
+                    <Badge tone="warning" mono size="xs">
+                      {activeTrack.sampleRate}
+                    </Badge>
+                    <Badge tone="accent" mono size="xs">
+                      {activeTrack.bitDepth}
+                    </Badge>
+                    <Button
+                      variant={selectedAlbum.favorite ? 'danger' : 'outline'}
+                      size="xs"
+                      leftIcon={
+                        <Heart className={`w-3 h-3 ${selectedAlbum.favorite ? 'fill-current' : ''}`} />
+                      }
                       onClick={() => toggleFavorite(selectedAlbum)}
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 ${
-                        selectedAlbum.favorite ? 'bg-rose-500 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'
-                      }`}
                     >
-                      <Heart className={`w-3 h-3 ${selectedAlbum.favorite ? 'fill-current' : ''}`} /> 收藏专辑
-                    </button>
+                      {selectedAlbum.favorite ? '已收藏专辑' : '收藏专辑'}
+                    </Button>
                   </div>
 
-                  <h3 className="text-lg font-extrabold text-white leading-tight truncate">{activeTrack.title}</h3>
-                  <p className="text-sm text-slate-300 font-medium truncate">{activeTrack.artist}</p>
-                  <p className="text-xs text-slate-400 truncate">
-                    专辑: <span className="text-slate-200">{selectedAlbum.title}</span>{selectedAlbum.year ? ` (${selectedAlbum.year})` : ''}
+                  <h2 className="text-lg font-semibold text-ink-primary leading-tight truncate select-text">
+                    {activeTrack.title}
+                  </h2>
+                  <p className="text-sm text-ink-secondary font-medium truncate select-text">
+                    {activeTrack.artist}
+                  </p>
+                  <p className="text-xs text-ink-muted truncate select-text">
+                    专辑: <span className="text-ink-secondary">{selectedAlbum.title}</span>
+                    {selectedAlbum.year ? ` (${selectedAlbum.year})` : ''}
                   </p>
 
-                  {/* Real-time Web Audio Spectrum Visualizer */}
-                  <div className="flex items-end gap-1 h-8 pt-2 justify-center sm:justify-start">
-                    {bars.map((h, i) => (
-                      <div
-                        key={i}
-                        className={`w-1.5 bg-gradient-to-t from-amber-500 to-sky-400 rounded-full transition-all duration-75 ${isPlaying ? 'opacity-100' : 'opacity-25'}`}
-                        style={{ height: `${h}%` }}
-                      />
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Transport */}
-              <div className="mt-6 pt-5 border-t border-slate-800/80 space-y-3">
-                <div className="space-y-1">
-                  <div onClick={seek} className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden cursor-pointer">
-                    <div className="bg-gradient-to-r from-amber-400 to-sky-400 h-full rounded-full" style={{ width: `${progressPct}%` }} />
-                  </div>
-                  <div className="flex justify-between text-[10px] font-mono text-slate-400">
-                    <span>{src ? fmt(position) : '--:--'}</span>
-                    <span>{length ? fmt(length) : activeTrack.duration}</span>
-                  </div>
-                  {!src && activeTrack.resourceId && (
-                    <div className="flex items-center justify-between text-[11px] text-amber-300">
-                      <span>{activeTrack.format} 需调用外置 Hi-Fi 播放器直解</span>
-                      <button onClick={() => openExternal(activeTrack.resourceId)} className="flex items-center gap-1 underline">
-                        <ExternalLink className="w-3 h-3" /> 用系统播放器打开
-                      </button>
-                    </div>
-                  )}
-                  {playError && <p className="text-[10px] text-rose-400">{playError}</p>}
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => setShuffle(!shuffle)}
-                      title="随机播放"
-                      className={`p-2 rounded-xl transition-colors ${shuffle ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800/60 text-slate-400 hover:text-white'}`}
-                    >
-                      <Shuffle className="w-3.5 h-3.5" />
-                    </button>
-                    <button onClick={handlePrev} className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300">
-                      <SkipBack className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => setIsPlaying(!isPlaying)}
-                      className="p-3 rounded-2xl bg-gradient-to-tr from-amber-500 to-amber-400 text-black font-bold shadow-lg hover:scale-105 transition-all"
-                    >
-                      {isPlaying ? <Pause className="w-5 h-5 fill-black" /> : <Play className="w-5 h-5 fill-black translate-x-0.5" />}
-                    </button>
-                    <button onClick={handleNext} className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300">
-                      <SkipForward className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => setRepeatMode((m) => (m === 'off' ? 'all' : m === 'all' ? 'one' : 'off'))}
-                      title={`循环模式: ${repeatMode}`}
-                      className={`px-2 py-1.5 rounded-xl text-[10px] font-mono flex items-center gap-1 ${
-                        repeatMode !== 'off' ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800/60 text-slate-400'
-                      }`}
-                    >
-                      <Repeat className="w-3.5 h-3.5" />
-                      {repeatMode === 'one' ? '1' : ''}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2 w-32">
-                    <Volume2 className="w-4 h-4 text-slate-400 shrink-0" />
-                    <input
-                      type="range"
-                      min="0"
-                      max="100"
-                      value={volume}
-                      onChange={(e) => setVolume(Number(e.target.value))}
-                      className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-amber-400"
+                  <div className="pt-2 flex justify-center sm:justify-start">
+                    <AudioSpectrumCanvas
+                      analyserRef={analyserRef}
+                      isPlaying={isPlaying}
+                      hasSrc={Boolean(src)}
                     />
                   </div>
                 </div>
               </div>
-            </div>
+
+              {/* Transport Controls */}
+              <div className="mt-5 pt-4 border-t border-border-subtle space-y-3">
+                <div className="space-y-1.5">
+                  <div
+                    role="slider"
+                    tabIndex={src && length > 0 ? 0 : -1}
+                    aria-label="播放进度"
+                    aria-valuemin={0}
+                    aria-valuemax={Math.round(length)}
+                    aria-valuenow={Math.round(position)}
+                    onClick={seek}
+                    onKeyDown={(e) => {
+                      const el = audioRef.current;
+                      if (!el || !src || !length) return;
+                      if (e.key === 'ArrowRight') {
+                        el.currentTime = Math.min(length, el.currentTime + 5);
+                      } else if (e.key === 'ArrowLeft') {
+                        el.currentTime = Math.max(0, el.currentTime - 5);
+                      }
+                    }}
+                    className={`w-full bg-inset border border-border-subtle h-2 rounded-full overflow-hidden ${
+                      src && length > 0 ? 'cursor-pointer' : 'opacity-60'
+                    }`}
+                  >
+                    <div
+                      className="bg-accent h-full rounded-full transition-[width] duration-150"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <div className="flex justify-between text-[11px] font-mono tabular-nums text-ink-muted">
+                    <span>{src ? formatDuration(position) : '--:--'}</span>
+                    <span>{length ? formatDuration(length) : activeTrack.duration}</span>
+                  </div>
+
+                  {!src && activeTrack.resourceId && (
+                    <div className="flex items-center justify-between gap-2 text-xs text-warning pt-0.5">
+                      <span>{activeTrack.format} 需调用外置 Hi-Fi 播放器直解</span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        leftIcon={<ExternalLink className="w-3 h-3" />}
+                        onClick={() => openExternal(activeTrack.resourceId)}
+                      >
+                        用系统播放器打开
+                      </Button>
+                    </div>
+                  )}
+                  {playError && (
+                    <p role="alert" className="text-xs text-danger">
+                      {playError}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      iconOnly
+                      active={shuffle}
+                      aria-pressed={shuffle}
+                      aria-label="随机播放"
+                      title="随机播放"
+                      onClick={() => setShuffle((v) => !v)}
+                      leftIcon={<Shuffle className="w-3.5 h-3.5" />}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      iconOnly
+                      aria-label="上一首"
+                      title="上一首"
+                      onClick={handlePrev}
+                      leftIcon={<SkipBack className="w-4 h-4" />}
+                    />
+                    <Button
+                      variant="primary"
+                      size="md"
+                      iconOnly
+                      aria-label={isPlaying ? '暂停播放' : '开始播放'}
+                      title={isPlaying ? '暂停' : '播放'}
+                      onClick={() => {
+                        setHasActivatedSession(true);
+                        setIsPlaying((p) => !p);
+                      }}
+                      leftIcon={
+                        isPlaying ? (
+                          <Pause className="w-4 h-4 fill-current" />
+                        ) : (
+                          <Play className="w-4 h-4 fill-current ml-0.5" />
+                        )
+                      }
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      iconOnly
+                      aria-label="下一首"
+                      title="下一首"
+                      onClick={handleNext}
+                      leftIcon={<SkipForward className="w-4 h-4" />}
+                    />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      active={repeatMode !== 'off'}
+                      aria-label={`循环模式: ${repeatMode}`}
+                      title={`循环模式: ${repeatMode === 'off' ? '关闭' : repeatMode === 'all' ? '列表循环' : '单曲循环'}`}
+                      onClick={() =>
+                        setRepeatMode((m) => (m === 'off' ? 'all' : m === 'all' ? 'one' : 'off'))
+                      }
+                      leftIcon={<Repeat className="w-3.5 h-3.5" />}
+                    >
+                      {repeatMode === 'one' ? '单曲' : repeatMode === 'all' ? '循环' : '关闭'}
+                    </Button>
+                  </div>
+
+                  <div className="flex items-center gap-2 w-36">
+                    <Volume2 className="w-4 h-4 text-ink-muted shrink-0" aria-hidden="true" />
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      aria-label="输出音量"
+                      value={volume}
+                      onChange={(e) => setVolume(Number(e.target.value))}
+                      className="w-full h-1.5 bg-inset rounded-lg appearance-none cursor-pointer accent-accent"
+                    />
+                    <span className="text-[11px] font-mono tabular-nums text-ink-muted w-8 text-right shrink-0">
+                      {volume}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </Panel>
 
             {/* Tracklist */}
-            <div className="lg:col-span-5 bg-slate-900/60 border border-slate-800/80 rounded-2xl p-5 shadow-2xl flex flex-col">
-              <div className="flex items-center justify-between mb-3 pb-2 border-b border-slate-800">
-                <div className="flex items-center gap-2 text-sm font-bold text-white">
-                  <ListMusic className="w-4 h-4 text-amber-400" />
-                  曲目列表 ({selectedAlbum.tracks.length} 首)
-                </div>
-                <span className="text-[11px] text-slate-400 font-mono">{selectedAlbum.format}</span>
-              </div>
-
+            <Panel
+              variant="surface"
+              padding="md"
+              className="lg:col-span-5 flex flex-col"
+              icon={<ListMusic className="w-4 h-4 text-accent" />}
+              title={`曲目列表 (${selectedAlbum.tracks.length} 首)`}
+              headerRight={
+                <Badge tone="neutral" mono size="xs">
+                  {selectedAlbum.format}
+                </Badge>
+              }
+            >
               <div className="flex-1 space-y-1.5 overflow-y-auto max-h-[340px] pr-1">
                 {selectedAlbum.tracks.map((track, idx) => {
                   const isCurrent = idx === currentTrackIndex;
                   return (
-                    <div
+                    <button
                       key={`${track.trackNo}-${idx}`}
-                      onClick={() => { setCurrentTrackIndex(idx); setIsPlaying(true); }}
-                      className={`p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
+                      type="button"
+                      aria-current={isCurrent ? 'true' : undefined}
+                      onClick={() => {
+                        setCurrentTrackIndex(idx);
+                        setHasActivatedSession(true);
+                        setIsPlaying(true);
+                      }}
+                      className={`w-full text-left p-2.5 rounded-lg border flex items-center justify-between gap-2 transition-colors duration-150 ease-studio ${
                         isCurrent
-                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                          : 'bg-slate-950/40 border-slate-800/60 text-slate-300 hover:bg-slate-800/50 hover:text-white'
+                          ? 'bg-accent-tint border-accent-border text-ink-primary'
+                          : 'bg-inset border-border-subtle text-ink-secondary hover:bg-elevated hover:text-ink-primary'
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="text-xs font-mono font-bold w-4 text-slate-500 shrink-0">
-                          {isCurrent ? <Disc className="w-3.5 h-3.5 text-amber-400 animate-spin" /> : track.trackNo}
+                        <span className="text-xs font-mono tabular-nums font-semibold w-5 text-ink-muted shrink-0 flex items-center justify-center">
+                          {isCurrent ? (
+                            <Disc
+                              className={`w-3.5 h-3.5 text-accent ${isPlaying ? 'animate-spin' : ''}`}
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            track.trackNo
+                          )}
                         </span>
                         <div className="min-w-0">
                           <div className="text-xs font-semibold truncate">{track.title}</div>
-                          <div className="text-[10px] text-slate-400 truncate">{track.artist}</div>
+                          <div className="text-[11px] text-ink-muted truncate">{track.artist}</div>
                         </div>
                       </div>
-                      <span className="text-[11px] font-mono text-slate-400 shrink-0 ml-2">{track.duration}</span>
-                    </div>
+                      <span className="text-[11px] font-mono tabular-nums text-ink-muted shrink-0">
+                        {track.duration}
+                      </span>
+                    </button>
                   );
                 })}
               </div>
-            </div>
+            </Panel>
           </div>
 
           {/* Paginated Album Shelf */}
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                <Disc className="w-4 h-4 text-amber-400" />
-                专辑唱片架 ({total.toLocaleString()})
-              </h4>
-              {totalPages > 1 && (
-                <div className="flex items-center gap-2 text-xs text-slate-400">
-                  <span>第 {page}/{totalPages} 页</span>
-                  <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page <= 1} className="p-1 rounded bg-slate-800 disabled:opacity-40"><ChevronLeft className="w-3.5 h-3.5" /></button>
-                  <button onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={page >= totalPages} className="p-1 rounded bg-slate-800 disabled:opacity-40"><ChevronRight className="w-3.5 h-3.5" /></button>
-                </div>
-              )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-ink-primary flex items-center gap-2">
+                <Disc className="w-4 h-4 text-accent" aria-hidden="true" />
+                <span>专辑唱片架</span>
+                <span className="text-xs font-mono tabular-nums text-ink-muted">
+                  ({total.toLocaleString()})
+                </span>
+              </h2>
+              <Pagination
+                compact
+                page={page}
+                totalPages={totalPages}
+                total={total}
+                unitLabel="张"
+                onPageChange={setPage}
+              />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {albums.map((album) => {
                 const isSelected = album.id === selectedAlbum.id;
                 return (
-                  <div
+                  <button
                     key={album.id}
-                    onClick={() => { setSelectedId(album.id); setCurrentTrackIndex(0); setIsPlaying(true); }}
-                    className={`p-3 rounded-2xl border transition-all cursor-pointer flex items-center gap-3 ${
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      setSelectedId(album.id);
+                      setCurrentTrackIndex(0);
+                      setHasActivatedSession(true);
+                      setIsPlaying(true);
+                    }}
+                    className={`w-full text-left p-3 rounded-xl border transition-colors duration-150 ease-studio flex items-center gap-3 ${
                       isSelected
-                        ? 'bg-slate-900 border-amber-500/50 shadow-lg shadow-amber-500/10'
-                        : 'bg-slate-900/40 border-slate-800/80 hover:bg-slate-900/80 hover:border-slate-700'
+                        ? 'bg-elevated border-accent-border'
+                        : 'bg-surface border-border-subtle hover:bg-elevated/70 hover:border-border-default'
                     }`}
                   >
                     {album.cover ? (
-                      <img src={apiUrl(album.cover)} alt={album.title} loading="lazy" className="w-14 h-14 rounded-xl object-cover border border-slate-700 shrink-0" />
+                      <img
+                        src={apiUrl(album.cover)}
+                        alt={album.title}
+                        loading="lazy"
+                        className="w-14 h-14 rounded-lg object-cover border border-border-subtle shrink-0 bg-inset"
+                      />
                     ) : (
-                      <div className="w-14 h-14 rounded-xl bg-gradient-to-br from-amber-700 to-slate-900 border border-slate-700 flex items-center justify-center shrink-0">
-                        <Disc className="w-5 h-5 text-amber-300/70" />
+                      <div className="w-14 h-14 rounded-lg bg-inset border border-border-subtle flex items-center justify-center shrink-0">
+                        <Disc className="w-5 h-5 text-ink-muted" aria-hidden="true" />
                       </div>
                     )}
                     <div className="flex-1 min-w-0">
-                      <h5 className="text-xs font-bold text-white truncate flex items-center gap-1">
-                        {album.favorite && <Heart className="w-3 h-3 text-rose-400 fill-rose-400 shrink-0" />}
-                        {album.title}
-                      </h5>
-                      <p className="text-[11px] text-slate-400 truncate">{album.artist}</p>
-                      <div className="mt-1 flex items-center gap-1.5 text-[10px]">
-                        <span className="font-mono px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                      <div className="text-[13px] font-semibold text-ink-primary truncate flex items-center gap-1.5">
+                        {album.favorite && (
+                          <Heart className="w-3 h-3 text-danger fill-current shrink-0" aria-hidden="true" />
+                        )}
+                        <span className="truncate">{album.title}</span>
+                      </div>
+                      <p className="text-[11px] text-ink-muted truncate mt-0.5">{album.artist}</p>
+                      <div className="mt-1.5 flex items-center gap-1.5 text-[11px]">
+                        <Badge tone="neutral" mono size="xs">
                           {album.year || '—'}
-                        </span>
-                        <span className="text-slate-500 truncate">{album.format}</span>
+                        </Badge>
+                        <span className="text-ink-muted truncate font-mono">{album.format}</span>
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -560,4 +819,5 @@ export const LocalMusicStudio: React.FC<Props> = ({ onNowPlayingChange, controll
     </div>
   );
 };
+
 export default LocalMusicStudio;

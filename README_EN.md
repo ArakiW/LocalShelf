@@ -27,24 +27,35 @@
 | **Real Travel & Birding GPS Map** | ✅ Interactive Leaflet map with **Google Maps (Satellite Hybrid / Road / Terrain), Baidu Maps (`EPSG:BD09MC` Ellipsoidal Mercator + BD-09), Gaode/Amap (GCJ-02), and CartoDB Dark**, including automatic China datum alignment; **100% offline reverse geocoder** (~180 Chinese cities, 39 East Asian birding wetlands/reserves, 75 global hubs); Travel Passport counter (`Countries / Cities / Wetlands`), route polylines, and **GPX 1.1 / Google Earth KML** track export |
 | **Cinema & Anime Series Rails** | ✅ Smart Movie vs. Camera Clip (`DSC*` / `DJI_*`) separation, multi-edition cut grouping, Kodi `.nfo` parsing, `ffmpeg` keyframe poster generation, and cached `ffprobe` stream inspection; **embedded MKV/MP4 soft-subtitle extraction to WebVTT** for browser playback + **one-click indexing into FTS5 Quote Search**; one-click launch in `mpv` / `VLC` / `PotPlayer` / `MPC-HC` at exact timestamps |
 | **Subtitle Dialogue & Knowledge Graph** | ✅ Bilingual CJK + Latin SQLite FTS5 search across external and extracted embedded subtitle cues, **1080×1350 Quote Poster PNG export**, and an interactive SVG Knowledge Graph linking directors/studios across the full film catalog |
-| **Local Music & Vinyl Studio** | ✅ Lossless FLAC / ALAC / WAV / OPUS / MP3 library with embedded cover art, live Web Audio API spectrum visualizer, and a **persistent cross-studio mini-player** |
-| **Hardware FFmpeg Transcoder & Private Cloud** | ✅ Auto-probed **NVIDIA NVENC / Intel QSV / AMD AMF** hardware encoding with live FPS/ETA and strict ADR-001 output-directory guards; **Immich / SMB / WebDAV / fnOS** node connectivity & latency checks |
-| **Drives, Visual Similarity & Backup/Restore** | ✅ **Directory-mtime incremental fast rescan** for seconds-scale library updates; read-only SHA-256 byte-exact duplicate audit; **64-bit perceptual dHash visual similarity clustering + Laplacian sharpness keeper ranking**; **online SQLite ZIP backup & integrity-checked live restore** (creates an automatic pre-restore safety snapshot before restoring) |
+| **Local Music & Vinyl Studio** | ✅ Lossless FLAC / ALAC / WAV / OPUS / MP3 library with embedded cover art, zero-rerender HiDPI Canvas Web Audio spectrum visualizer, and a **ref-driven persistent cross-studio mini-player** |
+| **Hardware FFmpeg Transcoder & Private Cloud** | ✅ Auto-probed **NVIDIA NVENC / Intel QSV / AMD AMF** hardware encoding with live FPS/ETA and `realpath` ADR-001 output-directory guards; **Immich / SMB / WebDAV (with Basic Auth) / fnOS** node connectivity & latency checks |
+| **Drives, Visual Similarity & Backup/Restore** | ✅ **Directory-mtime incremental fast rescan** for seconds-scale library updates (with automatic full-scan fallback when deleted folders affect series/albums); read-only SHA-256 byte-exact duplicate audit; **64-bit perceptual dHash visual similarity clustering + Laplacian sharpness keeper ranking**; **online SQLite ZIP backup & integrity-checked live restore** (with automatic pre-restore safety snapshot and zip-bomb size ceiling) |
 
 ---
 
-## Large-Library Benchmarks (70,000+ Photos)
+## Modular Architecture & Hardening (v1.4.x)
 
-Measured on a Windows 11 + DirectML test catalog containing **70,000+ photos, ~4,000 videos, ~100 TV/anime series, ~500 lossless albums, and ~9,000 geotagged photos**:
+- **Modular Backend Split**:
+  - `Windows/backend/core/db/` splits SQLite persistence into 6 focused repository mixins (`schema`, `library_repo`, `bird_repo`, `curation_repo`, `media_ops_repo`, `backup_health_repo`) behind the `core/database.py` compatibility facade, adding version-keyed lookup caches, locked atomic `set_curation()`, single-transaction `batch_curate()`, and `PRAGMA wal_checkpoint(TRUNCATE)` shutdown.
+  - `Windows/backend/api/` splits the loopback HTTP server into 7 modules (`state`, `http_utils`, `catalog_queries`, `geo_service`, `bird_service`, `media_system_service`, `router`) behind the `server.py` facade while keeping all 56 REST routes intact, adding `Host`/`Origin` DNS-rebinding guards, `realpath` ADR-001 containment, a media extension allowlist for OS open actions, and `POST /api/system/shutdown`.
+  - **AI & Electron Reliability**: `bioclip2_onnx.py` serializes DirectML inference via an internal `RLock` with `enable_mem_pattern = False` + `ORT_SEQUENTIAL`; Electron (`electron/main.cjs`) enables `sandbox: true`, a `will-navigate` guard, single-instance locking, rolling `%LOCALAPPDATA%\LocalShelfCatalog\logs\backend.log`, and graceful backend shutdown with Windows `taskkill /T /F` fallback.
+- **Unified "Obsidian Darkroom" Frontend System**:
+  - Standardized CSS tokens, 12 shared UI primitives (`src/components/ui/`), domain TypeScript modules (`src/types/`), cached hooks (`src/hooks/`), a decluttered single-sidebar shell (`src/components/shell/`), and decomposed studio sub-modules (`components/{birds,photobook,map,cinema,music,drives}/`) eliminating native `window.confirm` prompts and redundant refetches.
 
-| Endpoint / Metric | Measured Result |
+---
+
+## Large-Library Performance Profile
+
+Measured on large multi-terabyte local test catalogs (tens of thousands of RAW/HEIC photos, thousands of HD/4K videos, and lossless albums on Windows 11 + DirectML):
+
+| Endpoint / Metric | Typical Result |
 |---|---|
-| `GET /api/photos?page=1&pageSize=60` (warm paging over 70,000+ photos) | **~4.4 ms** (deep paging: **~4.0 ms**) |
-| `GET /api/facets` (cameras, lenses, cities, years, telephoto counts) | **~2.8 ms** |
-| `GET /api/photos/timeline` (20-year monthly breakdown) | **~2.1 ms** |
-| `GET /api/birds/batch/preview?minFocalLength=200` | **<50 ms** (isolates telephoto wildlife shots, skipping ~90% wide/phone photos) |
-| Vite production bundle (`React.lazy()` across 11 studios) | **263 kB entry chunk (80 kB gzip)**, zero chunk-size warnings |
-| Automated E2E test suite (`test_localshelf.py`) | **12 / 12 passing** (17/17 bird fixture accuracy, 0% negative false positives) |
+| `GET /api/photos?page=1&pageSize=60` (warm paging at scale) | **~4 ms** (zero-copy hot cache + per-page enrichment) |
+| `GET /api/facets` (cameras, lenses, cities, years, telephoto counts) | **~3 ms** (version-keyed cache) |
+| `GET /api/photos/timeline` (multi-year monthly breakdown) | **~2 ms** |
+| `GET /api/birds/batch/preview?minFocalLength=200` | **<50 ms** (isolates telephoto wildlife shots, skipping wide/phone frames) |
+| Vite production bundle (`React.lazy()` across 11 studios) | **~260 kB entry class**, zero chunk-size warnings |
+| Dual automated test suite (`test_unit_core.py` + `test_localshelf.py`) | **21 zero-ONNX unit/security tests (<2s, wired in CI) + 12 full E2E tests** |
 
 ---
 
@@ -87,9 +98,13 @@ npm run dev
 npx electron .
 ```
 
-### 3. Run the Automated Test Suite
-The 12-test E2E suite runs in an isolated temporary catalog (`LOCALSHELF_CATALOG_DIR`) and never touches `%LOCALAPPDATA%\LocalShelfCatalog`:
+### 3. Run the Automated Test Suites
+Both suites run in isolated temporary directories (`LOCALSHELF_CATALOG_DIR`) and never touch `%LOCALAPPDATA%\LocalShelfCatalog`:
 ```powershell
+# Fast zero-ONNX unit & security regression suite (21 tests, <2s, runs in GitHub Actions CI)
+python Windows\backend\tests\test_unit_core.py
+
+# Full E2E integration suite (12 tests: BioCLIP 2 ONNX inference, FFmpeg transcoding, backup/restore, MKV FTS)
 python Windows\backend\tests\test_localshelf.py
 ```
 
@@ -132,14 +147,20 @@ LocalShelf/
     ├── ARCHITECTURE.md                    # System architecture & subsystem design
     ├── API_REFERENCE.md                   # Complete local REST API documentation (v1.4.0)
     ├── DEPLOYMENT_GUIDE.md                # Packaging & hardware recommendations
-    ├── electron/                          # Electron 33 desktop shell & safe IPC
-    ├── frontend/                          # React 19 + TypeScript + Tailwind (11 studios)
+    ├── electron/                          # Electron 33 desktop shell (sandbox:true, single-instance, graceful quit)
+    ├── frontend/                          # React 19 + TypeScript + Obsidian Darkroom Design System
+    │   └── src/
+    │       ├── types/ & hooks/            # Shared domain types & cached hooks
+    │       ├── components/ui/ & shell/    # 12 shared UI primitives & unified navigation shell
+    │       └── components/{birds,photobook,map,cinema,music,drives}/ # Modular studio sub-components
     └── backend/
-        ├── server.py                      # Stdlib loopback HTTP server
+        ├── server.py                      # Compatibility facade & CLI entry point
+        ├── api/                           # Modular HTTP router, query, geo, bird & system services
         ├── cli.py                         # Headless bird identification CLI
-        ├── core/                          # SQLite FTS5, offline geocoder, incremental scan, dHash, FFmpeg transcoder
+        ├── core/                          # Scanner, offline geocoder, dHash, transcoder & core/db/ repos
+        ├── fixtures/                      # Single-source regression fixtures (no duplicate frontend copy)
         ├── models/                        # BioCLIP 2+++ ONNX engine & 325-species taxonomy
-        └── tests/                         # 12-test automated E2E suite
+        └── tests/                         # 21 zero-ONNX unit tests + 12 E2E integration tests
 ```
 
 ---

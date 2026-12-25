@@ -9,6 +9,7 @@ to group visually similar photos (re-compressed duplicates, resized copies, or n
 burst shots) and rank each group by Laplacian focus sharpness.
 """
 
+import logging
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 
 def compute_dhash_64(img: Image.Image) -> int:
@@ -84,8 +87,8 @@ def find_visual_similar_photos(
                         im.load()
                         img = im.convert("RGB")
                     break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed opening cached thumb %s: %s", cand_thumb, exc)
         if img is None:
             res = db.get_resource(rid)
             if not res or not os.path.isfile(res["file_path"]):
@@ -112,7 +115,13 @@ def find_visual_similar_photos(
 
     n = len(ready)
     if n < 2:
-        return {"scannedCount": n, "totalPool": total_pool, "groupCount": 0, "groups": []}
+        return {
+            "scannedCount": n,
+            "newlyHashed": len(new_rows),
+            "totalPool": total_pool,
+            "groupCount": 0,
+            "groups": [],
+        }
 
     # 4-band LSH over 64-bit hash (pigeonhole: Hamming <= 3 always hits >=1 band; for <=6 nearly 100% recall!)
     bands = [defaultdict(list) for _ in range(4)]

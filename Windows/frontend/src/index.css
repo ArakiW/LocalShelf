@@ -2,32 +2,166 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ============================================================================
+ * LocalShelf Design Tokens — "Obsidian Darkroom & Archival Field Studio"
+ * Operate + Experience hybrid system for pro desktop media & birding archives.
+ * ============================================================================ */
+:root {
+  color-scheme: dark;
+
+  /* 5-Tier Darkroom Elevation Ladder */
+  --ls-bg-canvas:        #0b0e14;
+  --ls-bg-canvas-rgb:    11 14 20;
+  --ls-bg-shell:         #0f131b;
+  --ls-bg-shell-rgb:     15 19 27;
+  --ls-bg-surface:       #141923;
+  --ls-bg-surface-rgb:   20 25 35;
+  --ls-bg-elevated:      #1b2230;
+  --ls-bg-elevated-rgb:  27 34 48;
+  --ls-bg-inset:         #0c1017;
+  --ls-bg-inset-rgb:     12 16 23;
+
+  /* 3-Tier Hairline Borders */
+  --ls-border-subtle:  rgba(148, 163, 184, 0.13);
+  --ls-border-default: rgba(148, 163, 184, 0.22);
+  --ls-border-strong:  rgba(148, 163, 184, 0.36);
+
+  /* 4-Tier WCAG AA+ Ink Hierarchy */
+  --ls-ink-primary:       #f1f5f9; /* >15:1 on surface */
+  --ls-ink-primary-rgb:   241 245 249;
+  --ls-ink-secondary:     #cbd5e1; /* >11:1 on surface */
+  --ls-ink-secondary-rgb: 203 213 225;
+  --ls-ink-muted:         #8b9bb0; /* 6.1:1 on surface (AA) */
+  --ls-ink-muted-rgb:     139 155 176;
+  --ls-ink-subtle:        #64748b; /* disabled & decorative ticks only */
+  --ls-ink-subtle-rgb:    100 116 139;
+
+  /* Primary Interactive Accent (Archival Cyan / Steel Sky) */
+  --ls-accent:           #38bdf8;
+  --ls-accent-rgb:       56 189 248;
+  --ls-accent-hover:     #60ccf9;
+  --ls-accent-hover-rgb: 96 204 249;
+  --ls-accent-ink:       #06131f;
+  --ls-accent-ink-rgb:   6 19 31;
+  --ls-accent-tint:      rgba(56, 189, 248, 0.12);
+  --ls-accent-border:    rgba(56, 189, 248, 0.34);
+
+  /* Secondary Ecological / Verified Accent (Field Emerald — BioCLIP, ADR-001, Online) */
+  --ls-bio:              #34d399;
+  --ls-bio-rgb:          52 211 153;
+  --ls-bio-hover:        #4ade80;
+  --ls-bio-hover-rgb:    74 222 128;
+  --ls-bio-ink:          #041a12;
+  --ls-bio-ink-rgb:      4 26 18;
+  --ls-bio-tint:         rgba(52, 211, 153, 0.12);
+  --ls-bio-border:       rgba(52, 211, 153, 0.34);
+
+  /* Semantic Statuses (strictly state-bound, never tab decoration) */
+  --ls-warning:          #f59e0b;
+  --ls-warning-rgb:      245 158 11;
+  --ls-warning-ink:      #1c1102;
+  --ls-warning-ink-rgb:  28 17 2;
+  --ls-warning-tint:     rgba(245, 158, 11, 0.13);
+  --ls-warning-border:   rgba(245, 158, 11, 0.36);
+
+  --ls-danger:           #fb7185;
+  --ls-danger-rgb:       251 113 133;
+  --ls-danger-ink:       #1f060c;
+  --ls-danger-ink-rgb:   31 6 12;
+  --ls-danger-tint:      rgba(251, 113, 133, 0.13);
+  --ls-danger-border:    rgba(251, 113, 133, 0.36);
+
+  /* Geometry & Motion */
+  --ls-radius-control: 8px;
+  --ls-radius-panel:   12px;
+  --ls-ease:           cubic-bezier(0.2, 0, 0, 1);
+  --ls-duration-fast:  150ms;
+  --ls-duration-base:  200ms;
+}
+
 @layer base {
+  html,
   body {
-    user-select: none;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background-color: var(--ls-bg-canvas);
+    color: var(--ls-ink-primary);
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+    caret-color: var(--ls-accent);
+  }
+
+  /* Theme browser selection & links from the obsidian palette */
+  ::selection {
+    background-color: rgba(56, 189, 248, 0.28);
+    color: #f8fafc;
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+
+  /* Crisp keyboard focus rings across all interactive elements */
+  :focus-visible {
+    outline: 2px solid var(--ls-accent);
+    outline-offset: 2px;
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+    border-color: var(--ls-accent-border);
+    box-shadow: 0 0 0 2px var(--ls-accent-tint);
+  }
+
+  /* Native dark option surfaces on Windows Chromium */
+  option {
+    background-color: var(--ls-bg-surface);
+    color: var(--ls-ink-primary);
   }
 }
 
-/* Custom Scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
-}
-::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.4);
-  border-radius: 9999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.6);
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
 }
 
-/* Leaflet + Tailwind v3 compatibility & dark theme polish */
+/* Darkroom Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: var(--ls-bg-canvas);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 155, 176, 0.28);
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 155, 176, 0.48);
+}
+
+/* Respect user motion sensitivity without destroying state feedback */
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin,
+  .animate-pulse,
+  .animate-ping,
+  .animate-bounce {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Leaflet + Tailwind v3 darkroom overrides */
 .leaflet-container {
-  background: #090d16;
+  background: var(--ls-bg-canvas);
   font-family: inherit;
 }
 .leaflet-container img.leaflet-tile {
@@ -35,22 +169,21 @@
   max-height: none !important;
 }
 .leaflet-control-zoom a {
-  background-color: rgba(15, 23, 42, 0.92) !important;
-  color: #e2e8f0 !important;
-  border-color: rgba(51, 65, 85, 0.9) !important;
+  background-color: var(--ls-bg-surface) !important;
+  color: var(--ls-ink-primary) !important;
+  border-color: var(--ls-border-default) !important;
 }
 .leaflet-control-zoom a:hover {
-  background-color: rgba(30, 41, 59, 0.98) !important;
-  color: #34d399 !important;
+  background-color: var(--ls-bg-elevated) !important;
+  color: var(--ls-accent) !important;
 }
 .leaflet-control-attribution {
-  background: rgba(9, 13, 22, 0.78) !important;
-  color: #94a3b8 !important;
-  font-size: 10px !important;
-  backdrop-filter: blur(4px);
+  background: rgba(11, 14, 20, 0.85) !important;
+  color: var(--ls-ink-muted) !important;
+  font-size: 11px !important;
 }
 .leaflet-control-attribution a {
-  color: #38bdf8 !important;
+  color: var(--ls-accent) !important;
 }
 .ls-photo-marker {
   background: transparent;

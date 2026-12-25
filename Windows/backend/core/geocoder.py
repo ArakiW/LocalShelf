@@ -211,12 +211,6 @@ PLACES: List[Tuple[float, float, float, str, str, str, str, str, str, bool]] = [
     (43.653, -79.383, 85,  "多伦多", "安大略", "加拿大", "Canada", "CA", "🇨🇦", False),
 ]
 
-# Fix tiny typo in Shanghai Botanical Garden flag above safely at module load
-_NORMALIZED_PLACES: List[Tuple[float, float, float, str, str, str, str, str, str, bool]] = [
-    (lat, lng, rad, city, reg, czh, cen, code, ("🇨🇳" if flag == "CN" else flag), wet)
-    for (lat, lng, rad, city, reg, czh, cen, code, flag, wet) in PLACES
-]
-
 _CACHE: Dict[Tuple[int, int], Optional[Dict]] = {}
 
 
@@ -245,9 +239,10 @@ def reverse_geocode(lat: float, lng: float) -> Dict:
     nearest_any = None
     nearest_any_d = 1e9
 
-    for (plat, plng, rad, city, reg, czh, cen, code, flag, is_wet) in _NORMALIZED_PLACES:
-        # Quick bounding reject
-        if abs(lat - plat) > 3.5 or abs(lng - plng) > 4.5:
+    lng_deg_bound = 4.5 / max(0.25, math.cos(math.radians(lat)))
+    for (plat, plng, rad, city, reg, czh, cen, code, flag, is_wet) in PLACES:
+        # Quick bounding reject (longitude window scaled by cos(lat) for high-latitude accuracy)
+        if abs(lat - plat) > 3.5 or abs(lng - plng) > lng_deg_bound:
             continue
         d = _approx_km(lat, lng, plat, plng)
         if d < nearest_any_d:

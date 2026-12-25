@@ -7,10 +7,10 @@ LocalShelf is a high-performance, native offline media, photography, vinyl music
 ## 1. System Overview & Architecture
 
 LocalShelf Windows Edition enforces strict **offline privacy** and **ADR-001 zero source modification**:
-- **Desktop Shell**: Electron 33 (`electron/main.cjs`) with native Windows controls, maximized startup, `F11` fullscreen, native file/folder pickers, and safe `shell.openExternal` handling for external map links.
-- **Frontend Workspace**: React 19, TypeScript, Vite (`React.lazy()` per-studio code splitting — 263 kB main bundle), Tailwind CSS, Lucide Icons, providing 11 full-fidelity studios engineered for **70,000+ photo & 4,000+ film libraries** with sub-20ms paginated browsing, multi-facet filtering, cross-studio deep links, and persistent cross-studio Hi-Res audio playback.
-- **Backend AI & Catalog Engine**: Python loopback service (`backend/server.py`, v1.4.0) running strictly on `127.0.0.1:48201` with zero external networking pip dependencies, version-keyed hot caches, zero-copy 70k+ read-only pagination, directory-mtime incremental fast rescan, online SQLite ZIP backups, and a Windows WMI deadlock guard for reliable Python 3.13/3.14 startup.
-- **BioCLIP 2+++ AI Bird Recognition**: Imageomics BioCLIP 2 (ViT-L/14) ONNX Runtime with **DirectML** (DirectX 12 GPU), CUDA, and CPU fallback:
+- **Desktop Shell**: Electron 33 (`electron/main.cjs`) with `sandbox: true`, single-instance locking, `will-navigate` protection, rolling backend logs (`%LOCALAPPDATA%\LocalShelfCatalog\logs\backend.log`), graceful `POST /api/system/shutdown` (with Windows `taskkill /T /F` fallback), `F11` fullscreen, native file/folder pickers, and safe `shell.openExternal` handling.
+- **Frontend Workspace**: React 19, TypeScript, Vite (`React.lazy()` per-studio code splitting), Tailwind CSS, and the unified **Obsidian Darkroom** design system (`src/types/`, `src/hooks/`, 12 shared primitives in `src/components/ui/`, single-sidebar shell in `src/components/shell/`, and decomposed studio modules under `components/{birds,photobook,map,cinema,music,drives}/`) delivering sub-20ms paginated browsing and zero-rerender Hi-Res audio playback.
+- **Backend AI & Catalog Engine**: Modular Python loopback service (`backend/server.py` facade + `backend/api/{state,http_utils,catalog_queries,geo_service,bird_service,media_system_service,router}.py` + `backend/core/db/{schema,library_repo,bird_repo,curation_repo,media_ops_repo,backup_health_repo}.py` behind `core/database.py`) running strictly on `127.0.0.1:48201` with Host/Origin DNS-rebinding checks, `realpath` ADR-001 enforcement, version-keyed hot caches, zero-copy read-only pagination, atomic curations, WAL checkpointing, directory-mtime incremental fast rescan, online SQLite ZIP backups, and a Windows WMI deadlock guard for reliable Python 3.13/3.14 startup.
+- **BioCLIP 2+++ AI Bird Recognition**: Imageomics BioCLIP 2 (ViT-L/14) ONNX Runtime with **DirectML** (DirectX 12 GPU, serialized via internal `RLock` with `enable_mem_pattern=False` + `ORT_SEQUENTIAL`), CUDA, and CPU fallback:
   - Complete **325-species** East Asian avian taxonomy (`models/east_asia_325_taxonomy.json`: Chinese names, IOC English names, Latin binomials, 56 families, 17 orders, China 2021 National Wildlife Protection Levels — 9 `CN-I` & 51 `CN-II`, ecological guilds, and synonym aliases).
   - **Four Inference Modes**:
     - `smart`: Aspect-preserving CLIP-mean letterbox + center + foreground saliency + flip TTA + adaptive multi-scale tile rescue.
@@ -65,9 +65,13 @@ npm run dev
 npx electron .
 ```
 
-### Running the Automated Test Suite
-The 12-test automated suite runs in an isolated temporary catalog (`LOCALSHELF_CATALOG_DIR`) and never touches `%LOCALAPPDATA%\LocalShelfCatalog`:
+### Running the Automated Test Suites
+Both suites run in isolated temporary catalogs (`LOCALSHELF_CATALOG_DIR`) and never touch `%LOCALAPPDATA%\LocalShelfCatalog`:
 ```powershell
+# Fast zero-ONNX unit & security regression suite (21 tests, <2s, runs in GitHub Actions CI)
+python Windows\backend\tests\test_unit_core.py
+
+# Full E2E integration suite (12 tests including BioCLIP 2 ONNX & FFmpeg)
 python Windows\backend\tests\test_localshelf.py
 ```
 

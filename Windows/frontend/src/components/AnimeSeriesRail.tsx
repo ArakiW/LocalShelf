@@ -1,47 +1,47 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Tv, Play, Film, Clock, Volume2, Subtitles, Search, ExternalLink,
-  FolderOpen, ChevronLeft, ChevronRight, CheckCircle2,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Play,
+  RotateCcw,
+  Subtitles,
+  Tv,
+  Volume2,
 } from 'lucide-react';
-import { apiGet, apiSend, apiUrl, buildQuery } from '../api';
-import { VideoPlayer, SubtitleTrack } from './VideoPlayer';
+import { apiGet, apiUrl, buildQuery, isAbortError, openExternalMedia, revealInExplorer } from '../api';
+import { useExternalPlayers } from '../hooks';
+import {
+  Badge,
+  Button,
+  CardGridSkeleton,
+  EmptyState,
+  Modal,
+  Pagination,
+  Panel,
+  SearchInput,
+  SegmentedControl,
+  SelectField,
+  StudioHeader,
+  useToast,
+} from './ui';
+import { VideoPlayer } from './VideoPlayer';
+import type { AnimeSeries, Episode } from '../types';
 
-interface Episode {
-  episodeNumber: number;
-  title: string;
-  duration: string;
-  audio: string;
-  sub: string;
-  season?: number;
-  resourceId?: string;
-  mediaUrl?: string;
-  playable?: boolean;
-  filename?: string;
-  resumeTimeSeconds?: number;
-  subtitles?: SubtitleTrack[];
-}
+const PAGE_SIZE = 24;
 
-interface AnimeSeries {
-  id: string;
-  title: string;
-  originalTitle: string;
-  creator: string;
-  seasonsCount: number;
-  seasons?: number[];
-  episodesCount: number;
-  status: string;
-  genre: string;
-  poster: string | null;
-  plot?: string | null;
-  episodes: Episode[];
-}
-
-const Poster: React.FC<{ src: string | null; className: string; alt?: string }> = ({ src, className, alt = '' }) =>
+const Poster: React.FC<{ src: string | null; className: string; alt?: string }> = ({
+  src,
+  className,
+  alt = '',
+}) =>
   src ? (
     <img src={apiUrl(src)} alt={alt} loading="lazy" className={className} />
   ) : (
-    <div className={`${className} bg-gradient-to-br from-rose-900/60 to-slate-900 flex items-center justify-center`}>
-      <Tv className="w-6 h-6 text-rose-300/60" />
+    <div className={`${className} bg-elevated flex items-center justify-center`}>
+      <Tv className="w-6 h-6 text-ink-muted" aria-hidden="true" />
     </div>
   );
 
@@ -50,61 +50,85 @@ interface Props {
 }
 
 export const AnimeSeriesRail: React.FC<Props> = () => {
+  const { players, selectedPlayer, setSelectedPlayer, selectedPlayerName } = useExternalPlayers();
+  const toast = useToast();
+
   const [items, setItems] = useState<AnimeSeries[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
+  const [loading, setLoading] = useState(false);
+
   const [q, setQ] = useState('');
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
-  const [selectedSeason, setSelectedSeason] = useState<number | 'all'>('all');
+  const [selectedSeason, setSelectedSeason] = useState<string>('all');
   const [playingEp, setPlayingEp] = useState<Episode | null>(null);
-  const [players, setPlayers] = useState<{ id: string; name: string }[]>([]);
-  const [selectedPlayer, setSelectedPlayer] = useState('default');
+
+  // Deliberately excludes `selectedId` so clicking a series card fires ZERO redundant GETs
+  const loadSeries = useCallback(
+    (signal?: AbortSignal) => {
+      setLoading(true);
+      apiGet<{ items?: AnimeSeries[]; total?: number; totalPages?: number }>(
+        `/api/series${buildQuery({ q, page, pageSize: PAGE_SIZE })}`,
+        signal
+      )
+        .then((res) => {
+          if (signal?.aborted) return;
+          const list = res.items || [];
+          setItems(list);
+          setTotal(res.total || 0);
+          setTotalPages(res.totalPages || 1);
+          setSelectedId((prev) => {
+            if (prev && list.some((s) => s.id === prev)) return prev;
+            setSelectedSeason('all');
+            return list[0]?.id;
+          });
+        })
+        .catch((err) => {
+          if (!isAbortError(err)) {
+            toast.error('剧集列表载入失败，请检查本地引擎状态');
+          }
+        })
+        .finally(() => {
+          if (!signal?.aborted) setLoading(false);
+        });
+    },
+    [q, page, toast]
+  );
 
   useEffect(() => {
-    apiGet<any[]>('/api/system/players')
-      .then((list) => {
-        setPlayers(list);
-        const pref = list.find((p) => p.id === 'mpv' || p.id === 'potplayer' || p.id === 'vlc');
-        if (pref) setSelectedPlayer(pref.id);
-      })
-      .catch(() => {});
-  }, []);
-
-  const loadSeries = useCallback(() => {
-    apiGet<any>(`/api/series${buildQuery({ q, page, pageSize: 24 })}`)
-      .then((res) => {
-        const list = res.items || [];
-        setItems(list);
-        setTotal(res.total || 0);
-        setTotalPages(res.totalPages || 1);
-        if (list.length && (!selectedId || !list.some((s: AnimeSeries) => s.id === selectedId))) {
-          setSelectedId(list[0].id);
-          setSelectedSeason('all');
-        }
-      })
-      .catch(() => {});
-  }, [q, page, selectedId]);
-
-  useEffect(() => {
-    const t = setTimeout(loadSeries, 120);
-    return () => clearTimeout(t);
+    const controller = new AbortController();
+    const t = window.setTimeout(() => loadSeries(controller.signal), 120);
+    return () => {
+      window.clearTimeout(t);
+      controller.abort();
+    };
   }, [loadSeries]);
 
   const selectedSeries = items.find((x) => x.id === selectedId) || items[0];
 
   const launchExternal = async (ep: Episode) => {
     if (!ep.resourceId) return;
-    await apiSend('POST', '/api/system/open', {
-      resourceId: ep.resourceId,
-      player: selectedPlayer,
-      startSeconds: ep.resumeTimeSeconds || 0,
-    }).catch(() => {});
+    try {
+      const res = await openExternalMedia({
+        resourceId: ep.resourceId,
+        player: selectedPlayer,
+        startSeconds: ep.resumeTimeSeconds || 0,
+      });
+      toast.info(`已调用 ${res.player || selectedPlayerName} 播放分集`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '外置播放器启动失败');
+    }
   };
 
   const revealEp = async (ep: Episode) => {
     if (!ep.resourceId) return;
-    await apiSend('POST', '/api/system/reveal', { resourceId: ep.resourceId }).catch(() => {});
+    try {
+      await revealInExplorer({ resourceId: ep.resourceId });
+      toast.info('已在 Windows 资源管理器中定位分集文件');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '定位本地文件失败');
+    }
   };
 
   const seasons = selectedSeries
@@ -112,269 +136,327 @@ export const AnimeSeriesRail: React.FC<Props> = () => {
     : [];
   const multiSeason = seasons.length > 1;
   const visibleEpisodes = selectedSeries
-    ? selectedSeries.episodes.filter((e) => selectedSeason === 'all' || (e.season ?? 1) === selectedSeason)
+    ? selectedSeries.episodes.filter(
+        (e) => selectedSeason === 'all' || String(e.season ?? 1) === selectedSeason
+      )
     : [];
-  const epLabel = (ep: Episode) => (multiSeason ? `S${ep.season ?? 1}E${ep.episodeNumber}` : `#${ep.episodeNumber}`);
+  const epLabel = (ep: Episode) =>
+    multiSeason ? `S${ep.season ?? 1}E${ep.episodeNumber}` : `#${ep.episodeNumber}`;
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <Tv className="w-6 h-6 text-rose-400" />
-            <h2 className="text-xl font-bold text-white tracking-tight">剧集与动漫追番档案 (Anime &amp; TV Series Rail)</h2>
-          </div>
-          <p className="text-xs text-slate-400 mt-1">
-            多季智能分集归档 · 断点追番进度记录 · 外置播放器一键直解 · 共 {total} 部剧集
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
-            <input
+    <div className="space-y-4">
+      <StudioHeader
+        icon={Tv}
+        title="剧集与动漫追番档案"
+        subtitleEn="Anime & TV Series Rail"
+        description={
+          <>
+            多季智能分集归档 · 断点追番进度记录 · 外置播放器一键直解 · 共{' '}
+            <span className="font-mono tabular-nums text-ink-secondary">{total.toLocaleString()}</span> 部剧集
+          </>
+        }
+        actions={
+          <>
+            <SearchInput
               value={q}
-              onChange={(e) => { setQ(e.target.value); setPage(1); }}
+              onChange={(val) => {
+                setQ(val);
+                setPage(1);
+              }}
               placeholder="搜索剧集、动漫、制作公司..."
-              className="pl-8 pr-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white w-56 focus:outline-none focus:border-rose-500 select-text"
+              className="w-56"
             />
-          </div>
-          {players.length > 0 && (
-            <select
-              value={selectedPlayer}
-              onChange={(e) => setSelectedPlayer(e.target.value)}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-200"
-            >
-              {players.map((pl) => (
-                <option key={pl.id} value={pl.id}>{pl.name}</option>
-              ))}
-            </select>
-          )}
-        </div>
-      </div>
+            {players.length > 0 && (
+              <SelectField
+                aria-label="外置播放器选择"
+                value={selectedPlayer}
+                onChange={setSelectedPlayer}
+                options={players.map((pl) => ({ value: pl.id, label: pl.name }))}
+              />
+            )}
+          </>
+        }
+      />
 
-      {!selectedSeries ? (
-        <div className="py-16 text-center text-sm text-slate-500">当前筛选条件下暂无剧集。</div>
+      {loading && items.length === 0 ? (
+        <CardGridSkeleton count={8} aspect="card" />
+      ) : !selectedSeries ? (
+        <EmptyState
+          icon={<Tv className="w-5 h-5" />}
+          title="当前筛选条件下暂无剧集"
+          description="尝试清除搜索词，或在硬盘仓中挂载您的剧集/番剧目录。"
+          action={
+            q ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+                onClick={() => {
+                  setQ('');
+                  setPage(1);
+                }}
+              >
+                清除检索条件
+              </Button>
+            ) : undefined
+          }
+        />
       ) : (
         <>
-          {/* Hero Banner */}
-          <div className="relative rounded-3xl overflow-hidden border border-slate-800 shadow-2xl bg-gradient-to-r from-slate-950 via-slate-900 to-rose-950/40 p-6 flex flex-col md:flex-row items-center gap-6">
+          {/* Hero Summary Panel */}
+          <Panel
+            variant="surface"
+            padding="lg"
+            className="flex flex-col md:flex-row items-center gap-6"
+          >
             <Poster
               src={selectedSeries.poster}
               alt={selectedSeries.title}
-              className="w-36 h-52 rounded-2xl object-cover shadow-2xl border-2 border-slate-700/80 shrink-0"
+              className="w-32 h-48 rounded-xl object-cover border border-border-default shrink-0"
             />
-            <div className="flex-1 space-y-2.5 text-center md:text-left">
-              <div className="flex flex-wrap items-center justify-center md:justify-start gap-2">
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+            <div className="flex-1 space-y-2.5 text-center md:text-left min-w-0">
+              <div className="flex flex-wrap items-center justify-center md:justify-start gap-1.5">
+                <Badge tone="accent" size="xs">
                   {selectedSeries.status}
-                </span>
-                <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-800 text-slate-300">
+                </Badge>
+                <Badge tone="neutral" mono size="xs">
                   {selectedSeries.seasonsCount} 季 · {selectedSeries.episodesCount} 话
-                </span>
-                <span className="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-400">{selectedSeries.genre}</span>
+                </Badge>
+                {selectedSeries.genre && (
+                  <Badge tone="neutral" size="xs">
+                    {selectedSeries.genre}
+                  </Badge>
+                )}
               </div>
-              <h3 className="text-2xl font-black text-white">{selectedSeries.title}</h3>
-              <p className="text-xs text-slate-300">
-                原名: <span className="italic">{selectedSeries.originalTitle}</span> · 制作: {selectedSeries.creator}
+              <h2 className="text-xl font-semibold text-ink-primary tracking-tight select-text">
+                {selectedSeries.title}
+              </h2>
+              <p className="text-xs text-ink-secondary select-text">
+                原名: <span className="italic text-ink-primary">{selectedSeries.originalTitle}</span> ·
+                制作: {selectedSeries.creator}
               </p>
               {selectedSeries.plot && (
-                <p className="text-xs text-slate-400 max-w-2xl leading-relaxed line-clamp-3">{selectedSeries.plot}</p>
+                <p className="text-xs text-ink-muted max-w-2xl leading-relaxed line-clamp-3 select-text">
+                  {selectedSeries.plot}
+                </p>
               )}
             </div>
-          </div>
+          </Panel>
 
           {/* Series Selector Grid */}
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                <Film className="w-4 h-4 text-rose-400" />
-                剧集列表 ({total})
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-ink-primary flex items-center gap-2">
+                <Film className="w-4 h-4 text-accent" aria-hidden="true" />
+                <span>剧集列表</span>
+                <span className="text-xs font-mono tabular-nums text-ink-muted">
+                  ({total.toLocaleString()})
+                </span>
               </h3>
-              {totalPages > 1 && (
-                <div className="flex items-center gap-2 text-xs text-slate-400">
-                  <span>第 {page}/{totalPages} 页</span>
-                  <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page <= 1} className="p-1 rounded bg-slate-800 disabled:opacity-40"><ChevronLeft className="w-3.5 h-3.5" /></button>
-                  <button onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={page >= totalPages} className="p-1 rounded bg-slate-800 disabled:opacity-40"><ChevronRight className="w-3.5 h-3.5" /></button>
-                </div>
-              )}
+              <Pagination
+                compact
+                page={page}
+                totalPages={totalPages}
+                total={total}
+                unitLabel="部"
+                onPageChange={setPage}
+              />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {items.map((item) => {
                 const isSelected = item.id === selectedSeries.id;
                 return (
-                  <div
+                  <button
                     key={item.id}
-                    onClick={() => { setSelectedId(item.id); setSelectedSeason('all'); }}
-                    className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-center gap-3 ${
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      setSelectedId(item.id);
+                      setSelectedSeason('all');
+                    }}
+                    className={`w-full text-left p-3 rounded-xl border transition-colors duration-150 ease-studio flex items-center gap-3 ${
                       isSelected
-                        ? 'bg-slate-900 border-rose-500/60 shadow-lg shadow-rose-500/10'
-                        : 'bg-slate-900/40 border-slate-800/80 hover:bg-slate-900/80 hover:border-slate-700'
+                        ? 'bg-accent-tint border-accent-border'
+                        : 'bg-surface border-border-subtle hover:bg-elevated/70 hover:border-border-default'
                     }`}
                   >
-                    <Poster src={item.poster} alt={item.title} className="w-12 h-16 rounded-xl object-cover border border-slate-700 shrink-0" />
+                    <Poster
+                      src={item.poster}
+                      alt={item.title}
+                      className="w-12 h-16 rounded-lg object-cover border border-border-subtle shrink-0"
+                    />
                     <div className="min-w-0 flex-1">
-                      <h4 className="text-xs font-bold text-white truncate">{item.title}</h4>
-                      <p className="text-[11px] text-slate-400 truncate">{item.creator}</p>
-                      <div className="mt-1 flex items-center gap-1.5 text-[10px] text-slate-500">
-                        <span className="font-mono text-rose-400">{item.episodesCount} 话</span>
-                        <span>·</span>
+                      <div className="text-[13px] font-semibold text-ink-primary truncate">
+                        {item.title}
+                      </div>
+                      <p className="text-[11px] text-ink-muted truncate mt-0.5">{item.creator}</p>
+                      <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-ink-muted tabular-nums">
+                        <span className="font-mono text-accent font-semibold">
+                          {item.episodesCount} 话
+                        </span>
+                        <span aria-hidden="true">·</span>
                         <span>{item.seasonsCount} 季</span>
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Season Tabs + Episodes */}
-          <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 shadow-2xl space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2">
-                <Tv className="w-4 h-4 text-rose-400" />
-                <h4 className="text-sm font-bold text-white">分集列表 ({visibleEpisodes.length} 集)</h4>
-              </div>
-              {multiSeason && (
-                <div className="flex flex-wrap items-center gap-1 text-xs">
-                  <button
-                    onClick={() => setSelectedSeason('all')}
-                    className={`px-2.5 py-1 rounded-lg ${selectedSeason === 'all' ? 'bg-rose-500 text-black font-bold' : 'bg-slate-800 text-slate-300'}`}
-                  >
-                    全部季
-                  </button>
-                  {seasons.map((s) => (
-                    <button
-                      key={s}
-                      onClick={() => setSelectedSeason(s)}
-                      className={`px-2.5 py-1 rounded-lg ${selectedSeason === s ? 'bg-rose-500 text-black font-bold' : 'bg-slate-800 text-slate-300'}`}
-                    >
-                      第 {s} 季
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2.5 max-h-[50vh] overflow-y-auto pr-1">
+          {/* Season Switcher + Episodes List */}
+          <Panel
+            variant="surface"
+            padding="md"
+            icon={<Tv className="w-4 h-4 text-accent" />}
+            title={`分集列表 (${visibleEpisodes.length} 集)`}
+            headerRight={
+              multiSeason ? (
+                <SegmentedControl
+                  ariaLabel="选择季数"
+                  size="xs"
+                  value={selectedSeason}
+                  onChange={setSelectedSeason}
+                  options={[
+                    { value: 'all', label: '全部季' },
+                    ...seasons.map((s) => ({ value: String(s), label: `第 ${s} 季` })),
+                  ]}
+                />
+              ) : undefined
+            }
+          >
+            <div className="space-y-2 max-h-[50vh] overflow-y-auto pr-1">
               {visibleEpisodes.map((ep) => (
                 <div
                   key={ep.resourceId || `${ep.season ?? 1}-${ep.episodeNumber}`}
-                  className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80 hover:border-rose-500/40 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className="p-3 rounded-xl bg-inset border border-border-subtle hover:border-border-default transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-12 h-11 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center font-black text-rose-400 text-xs shrink-0">
+                    <div className="w-12 h-10 rounded-lg bg-accent-tint border border-accent-border flex items-center justify-center font-mono font-semibold text-accent text-xs tabular-nums shrink-0">
                       {epLabel(ep)}
                     </div>
                     <div className="min-w-0">
-                      <h5 className="text-xs font-bold text-white truncate flex items-center gap-2">
-                        {ep.title}
+                      <div className="text-[13px] font-semibold text-ink-primary truncate flex items-center gap-2">
+                        <span className="truncate">{ep.title}</span>
                         {ep.resumeTimeSeconds && ep.resumeTimeSeconds > 5 ? (
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono flex items-center gap-0.5">
-                            <CheckCircle2 className="w-3 h-3" /> 续播 {Math.floor(ep.resumeTimeSeconds / 60)}m
-                          </span>
+                          <Badge
+                            tone="bio"
+                            mono
+                            size="xs"
+                            icon={<CheckCircle2 className="w-3 h-3" aria-hidden="true" />}
+                          >
+                            续播 {Math.floor(ep.resumeTimeSeconds / 60)}m
+                          </Badge>
                         ) : null}
-                      </h5>
-                      <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
-                        <span className="flex items-center gap-1"><Clock className="w-3 h-3 text-slate-500" /> {ep.duration}</span>
-                        <span className="flex items-center gap-1 text-slate-300"><Volume2 className="w-3 h-3 text-sky-400" /> {ep.audio}</span>
-                        <span className="flex items-center gap-1 text-amber-300"><Subtitles className="w-3 h-3 text-amber-400" /> {ep.sub}</span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-ink-muted tabular-nums">
+                        <span className="flex items-center gap-1">
+                          <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          {ep.duration}
+                        </span>
+                        <span className="flex items-center gap-1 text-ink-secondary">
+                          <Volume2 className="w-3 h-3 text-accent shrink-0" aria-hidden="true" />
+                          {ep.audio}
+                        </span>
+                        <span className="flex items-center gap-1 text-warning">
+                          <Subtitles className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          {ep.sub}
+                        </span>
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {ep.resourceId && (
                       <>
-                        <button
-                          onClick={() => revealEp(ep)}
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          iconOnly
+                          aria-label="在资源管理器中定位文件"
                           title="定位文件"
-                          className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                        </button>
-                        <button
+                          onClick={() => revealEp(ep)}
+                          leftIcon={<FolderOpen className="w-3.5 h-3.5" />}
+                        />
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          leftIcon={<ExternalLink className="w-3.5 h-3.5 text-accent" />}
                           onClick={() => launchExternal(ep)}
-                          className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-semibold flex items-center gap-1"
                         >
-                          <ExternalLink className="w-3.5 h-3.5" /> 外置播放
-                        </button>
+                          外置播放
+                        </Button>
                       </>
                     )}
-                    <button
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      leftIcon={<Play className="w-3.5 h-3.5 fill-current" />}
                       onClick={() => setPlayingEp(ep)}
-                      className="px-3.5 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-black font-bold text-xs flex items-center gap-1.5"
                     >
-                      <Play className="w-3.5 h-3.5 fill-black" /> 播放
-                    </button>
+                      播放
+                    </Button>
                   </div>
                 </div>
               ))}
             </div>
-          </div>
+          </Panel>
         </>
       )}
 
-      {/* Episode Modal */}
-      {playingEp && selectedSeries && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4" onClick={() => setPlayingEp(null)}>
-          <div
-            className="bg-slate-950 border border-slate-700 max-w-5xl w-full rounded-3xl p-6 shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2">
-                <Tv className="w-5 h-5 text-rose-400" />
-                <h4 className="text-sm font-bold text-white">正在播放: {epLabel(playingEp)} {playingEp.title}</h4>
-              </div>
-              <div className="flex items-center gap-2">
-                {playingEp.resourceId && (
-                  <button
-                    onClick={() => launchExternal(playingEp)}
-                    className="text-xs px-3 py-1 rounded-lg bg-sky-500 text-black font-bold flex items-center gap-1"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" /> 外置播放器打开
-                  </button>
-                )}
+      {/* Episode Player Modal */}
+      <Modal
+        open={Boolean(playingEp && selectedSeries)}
+        onClose={() => setPlayingEp(null)}
+        size="xl"
+        icon={<Tv className="w-4 h-4" />}
+        title={playingEp ? `正在播放: ${epLabel(playingEp)} ${playingEp.title}` : undefined}
+        subtitle={selectedSeries?.title}
+        headerActions={
+          playingEp?.resourceId ? (
+            <Button
+              variant="primary"
+              size="xs"
+              leftIcon={<ExternalLink className="w-3.5 h-3.5" />}
+              onClick={() => launchExternal(playingEp)}
+            >
+              用 {selectedPlayerName} 打开
+            </Button>
+          ) : undefined
+        }
+      >
+        {playingEp && selectedSeries && (
+          <div className="aspect-video bg-black rounded-xl flex items-center justify-center border border-border-subtle relative overflow-hidden">
+            {playingEp.playable && playingEp.mediaUrl && playingEp.resourceId ? (
+              <VideoPlayer
+                mediaUrl={playingEp.mediaUrl}
+                resourceId={playingEp.resourceId}
+                assetId={selectedSeries.id}
+                subtitles={playingEp.subtitles}
+              />
+            ) : (
+              <div className="relative z-10 text-center space-y-3 p-6">
                 <button
-                  onClick={() => setPlayingEp(null)}
-                  className="text-xs px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white"
+                  type="button"
+                  aria-label="使用外置播放器播放此分集"
+                  onClick={() => launchExternal(playingEp)}
+                  className="w-14 h-14 rounded-full bg-accent hover:bg-accent-hover text-accent-ink flex items-center justify-center mx-auto transition-colors"
                 >
-                  关闭
+                  <Play className="w-7 h-7 fill-current ml-0.5" />
                 </button>
+                <p className="text-xs text-ink-secondary font-mono max-w-md">
+                  {playingEp.mediaUrl
+                    ? `${playingEp.filename || '当前分集'} 为 MKV / 非原生封装，点击上方按钮使用 ${selectedPlayerName} 原画直解。`
+                    : '示例剧集 — 在硬盘仓添加本地剧集目录即可播放。'}
+                </p>
               </div>
-            </div>
-
-            <div className="aspect-video bg-black rounded-2xl flex items-center justify-center border border-slate-800 relative overflow-hidden">
-              {playingEp.playable && playingEp.mediaUrl && playingEp.resourceId ? (
-                <VideoPlayer
-                  mediaUrl={playingEp.mediaUrl}
-                  resourceId={playingEp.resourceId}
-                  assetId={selectedSeries.id}
-                  subtitles={playingEp.subtitles}
-                />
-              ) : (
-                <div className="relative z-10 text-center space-y-3 p-6">
-                  <button
-                    onClick={() => launchExternal(playingEp)}
-                    className="w-14 h-14 rounded-full bg-rose-500 text-black flex items-center justify-center mx-auto hover:scale-105 transition-transform"
-                  >
-                    <Play className="w-7 h-7 fill-black ml-1" />
-                  </button>
-                  <p className="text-xs text-slate-300 font-mono">
-                    {playingEp.mediaUrl
-                      ? `${playingEp.filename || '当前分集'} 为 MKV/非原生封装，点击上方一键使用外置播放器原画播放。`
-                      : '演示剧集 — 添加本地剧集目录即可播放。'}
-                  </p>
-                </div>
-              )}
-            </div>
+            )}
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
     </div>
   );
 };
+
 export default AnimeSeriesRail;
